@@ -51,7 +51,7 @@
     "cli": "node scripts/ensure-prisma-client.mjs && tsx src/cli.ts",
     "clean": "rm -rf dist coverage tsconfig.tsbuildinfo playwright-report test-results",
     "typecheck": "npm run db:generate && npm run contracts:check && tsc --project tsconfig.json --noEmit",
-    "test": "node scripts/ensure-prisma-client.mjs && npm run db:check-bootstrap && vitest run --passWithNoTests && node --test scripts/check-node-runtime.test.mjs",
+    "test": "node scripts/ensure-prisma-client.mjs && npm run db:check-bootstrap && vitest run --passWithNoTests && node --test scripts/check-node-runtime.test.mjs scripts/check-doc-versions.test.mjs",
     "test:watch": "node scripts/ensure-prisma-client.mjs && vitest",
     "test:e2e": "playwright test",
     "smoke:ollama": "node scripts/ensure-prisma-client.mjs && tsx scripts/smoke-ollama.ts",
@@ -81,7 +81,8 @@
     "hooks:install": "git config core.hooksPath .githooks",
     "bootstrap": "npm ci --ignore-scripts && npm --prefix tooling/release ci --ignore-scripts && npm run hooks:install",
     "generate:openapi": "tsx scripts/openapi.ts --write",
-    "check:openapi": "tsx scripts/openapi.ts"
+    "check:openapi": "tsx scripts/openapi.ts",
+    "check:doc-versions": "node scripts/check-doc-versions.mjs"
   },
   "dependencies": {
     "@hivemagnus/hive-common": "^0.11.1",
