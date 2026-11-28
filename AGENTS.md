@@ -26,7 +26,7 @@ Set up with `npm run bootstrap`. Before committing run the CI gates:
 
 ```bash
 npm run typecheck && npm run build && npm test
-npm run check:openapi && npm run scan:secrets && npm run check:private
+npm run check:openapi && npm run check:doc-versions && npm run scan:secrets && npm run check:private
 ```
 
 Regenerate and commit outputs when you change their sources:

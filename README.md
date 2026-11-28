@@ -184,8 +184,9 @@ set `HIVE_ROUTER_MEMORY_PROXY_TOKEN` to a HiveMem admin token minted with
 expires); with it, that token is only a fallback until its own expiry. Emberpath's HiveMem
 principal is `emberpath`, both for that token and for the `localId` of the Oathweave link. An
 installation from the Hive Router days whose memory data still belongs to `hive-router` moves
-it with HiveMem 1.9.0's `hivemem-server rename-agent --from hive-router --to emberpath` (the Hive
-suite does this during the upgrade) and then re-issues the token and updates the link. See
+it with `hivemem-server rename-agent --from hive-router --to emberpath` (HiveMem 1.9.0 or
+later; the Hive suite does this during the upgrade) and then re-issues the token and updates
+the link. See
 [Configuration](#configuration) for everything else.
 
 ## Features

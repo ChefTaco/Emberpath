@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- CI fails when a document names a version that is no longer current
+  (`npm run check:doc-versions`): Emberpath image tags, links into a Hive suite release, and
+  "Hive X.Y.Z pins …" claims, which name no version because the signed suite release manifest
+  is their only source. `CHANGELOG.md` and the retired 1.x launcher's documents are exempt.
+- The README names the HiveMem release that added `rename-agent` as a minimum (1.9.0 or later).
+
 ## [2.12.0] - 2026-11-28
 
 ### Upgrade notes
