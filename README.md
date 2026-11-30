@@ -228,6 +228,14 @@ the link. See
   link to the agent execution that made the call and list every provider attempt,
   Prometheus metrics, optional OpenTelemetry export, estimated usage when the
   provider does not report it, and an audit log of admin actions.
+- **Cognitive signals (optional, per request)**: a request with `emberpath_telemetry`
+  gets token log probability summaries (mean log probability, top-k entropy, lowest-margin
+  tokens), answer stability across a bounded number of extra samples billed to the key, and
+  reasoning tokens against the requested budget, each labelled `observed`, `inferred` or
+  `self-reported` with the provider and model that produced it, in the response and on the
+  trace (`emberpath-cognitive-signals/1`, see
+  [docs/COGNITIVE_SIGNALS.md](docs/COGNITIVE_SIGNALS.md)). Requests without the field are
+  unchanged.
 - **Model discovery**: `POST /api/providers/:id/discover` pulls live model
   lists into the catalog and keeps any operator overrides.
 - **Administration API**: providers and routing, traces, incidents, API keys,

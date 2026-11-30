@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Added
+
+- Optional cognitive signals, opted into per request with an `emberpath_telemetry` object in
+  the body of a non-streaming `/v1/chat/completions` or `/v1/completions` request
+  (`logprobs`, `topLogprobs` 1–20, `stabilitySamples` 0–4, `reasoningBudget`). The answer
+  gains `emberpath_cognitive_signals` (schema `emberpath-cognitive-signals/1`) and the header
+  `x-emberpath-cognitive-signals: attached`, and the trace a `telemetry.cognitive_signals`
+  event (token text left out). Signals: mean and minimum token log probability with the
+  lowest-margin tokens, renormalized top-k entropy, agreement across extra samples from the
+  same provider (exact match rate and word-set similarity), and reasoning tokens against the
+  requested `reasoning.max_tokens` or `thinking.budget_tokens`. Each carries a provenance
+  label (`observed`, `inferred` or `self-reported`) and the provider and model; a signal a
+  provider cannot give is `unavailable` with a reason, never filled in. Log probabilities are
+  requested from OpenAI-compatible providers (llama.cpp, vLLM, generic, OpenAI, OpenRouter);
+  a provider that refuses them is asked again without them. Stability samples are reserved
+  and charged to the client key with the answer, never fail over or touch circuit breakers,
+  and telemetry requests bypass the response cache. The field is never forwarded upstream,
+  and requests without it are unchanged. See `docs/COGNITIVE_SIGNALS.md`, which also notes
+  what activation-level telemetry from llama.cpp would need.
+
 ### Changed
 
 - CI fails when a document names a version that is no longer current

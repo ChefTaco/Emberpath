@@ -37,6 +37,8 @@ import { attemptDeadline, readInboundAttribution, type InboundAttribution } from
 import { decisionsError, decisionsRequestSchema, summarizeDecisionsRequest, type DecisionsErrorBody } from '../decisions-api/schema.js';
 import { planDecisions, type DecisionsRejection } from '../decisions-api/backends.js';
 import { executeDecisionsPlan } from '../decisions-api/execute.js';
+import { SIGNALS_HEADER, logprobsUnsupported, requestUnsupported, signalsForTrace, takeTelemetryOptions, withLogprobsRequest, type CognitiveSignalsEnvelope, type TelemetryPlan } from '../telemetry/cognitive-signals.js';
+import { LogprobsRouting, measureCognitiveSignals, signalSource, unavailableEnvelope } from './cognitive-telemetry.js';
 
 function toHeaderObject(headers: Headers): Record<string, string> {
   return Object.fromEntries(headers.entries());
@@ -322,6 +324,7 @@ async function runExecutionWithFailover(
   providers: ProviderRuntime[],
   traceId: string,
   deadlineMs: number,
+  logprobsRouting?: LogprobsRouting,
 ): Promise<FailoverResult> {
   const candidateProviders = decision.candidateProviderIds
     .map((providerId) => providers.find((provider) => provider.id === providerId))
@@ -408,7 +411,7 @@ async function runExecutionWithFailover(
       };
       try {
         upstreamAttempts += 1;
-        const execution = await adapter.execute(upstreamRoute, provider);
+        const execution = await executeWithOptionalLogprobs(adapter, upstreamRoute, provider, traceId, logprobsRouting, () => { upstreamAttempts += 1; });
         lastUpstreamExhausted = upstreamExhausted(execution.response.headers);
 
         if (shouldFailoverStatus(execution.response.status)) {
@@ -514,6 +517,61 @@ async function runExecutionWithFailover(
   });
 }
 
+/**
+ * Run one provider attempt, adding a log probability request when the client opted into
+ * cognitive telemetry and the provider can serve one. A provider that refuses it (HTTP 400)
+ * is asked again without it, so opting in never fails a request that would otherwise work.
+ */
+async function executeWithOptionalLogprobs(
+  adapter: ReturnType<typeof getProviderAdapter>,
+  route: RouteRequest,
+  provider: ProviderRuntime,
+  traceId: string,
+  logprobsRouting: LogprobsRouting | undefined,
+  countRetry: () => void,
+): Promise<ProviderExecution> {
+  if (!logprobsRouting?.plan.logprobs || logprobsUnsupported(route, provider.kind)) {
+    logprobsRouting?.set(provider.id, 'none');
+    return adapter.execute(route, provider);
+  }
+  const prepared = withLogprobsRequest(route, logprobsRouting.plan);
+  const execution = await adapter.execute(prepared.route, provider);
+  if (!prepared.injected || execution.response.status !== 400) {
+    logprobsRouting.set(provider.id, prepared.injected ? 'injected' : 'client');
+    return execution;
+  }
+  discardResponse(execution.response);
+  logprobsRouting.set(provider.id, 'rejected');
+  await addTraceEvent(traceId, {
+    type: 'telemetry.logprobs_rejected',
+    phase: 'execution',
+    message: `Provider ${provider.slug} refused a log probability request; repeating without it`,
+    data: { providerId: provider.id, status: 400 },
+  });
+  countRetry();
+  return adapter.execute(route, provider);
+}
+
+async function recordCognitiveSignals(traceId: string, envelope: CognitiveSignalsEnvelope): Promise<void> {
+  const available = Object.values(envelope.signals).filter((signal) => signal?.status === 'available').length;
+  await addTraceEvent(traceId, {
+    type: 'telemetry.cognitive_signals',
+    phase: 'execution',
+    message: `Cognitive signals: ${available} of ${Object.keys(envelope.signals).length} available`,
+    data: signalsForTrace(envelope),
+  });
+}
+
+/** Signals cannot be measured on a relayed stream: record why on the trace and tell the client. */
+function noteStreamedSignals(plan: TelemetryPlan | undefined, traceId: string, route: RouteRequest, provider: ProviderRuntime, model: string | undefined, headers: Headers): void {
+  if (!plan) return;
+  headers.set(SIGNALS_HEADER, 'unavailable');
+  const why = requestUnsupported(route) ?? { reason: 'provider_unsupported' as const, detail: `The ${provider.kind} adapter relays its answer as a stream` };
+  void recordCognitiveSignals(traceId, unavailableEnvelope(plan, traceId, signalSource(provider, model), why)).catch((error) => {
+    log('error', 'Failed to record cognitive signals', { error: error instanceof Error ? error.message : String(error) });
+  });
+}
+
 /** The upstream response headers the client is given (see `clientResponseHeaderName`). */
 function copyResponseHeaders(headers: Headers): Headers {
   const env = loadEnv();
@@ -581,7 +639,14 @@ async function executeRoute(
   options: { routingTrait?: string; upstreamPath?: string } = {},
 ): Promise<Response> {
   const startedAt = Date.now();
-  const route = await buildRouteRequest(context, endpointKind, options);
+  const requested = await buildRouteRequest(context, endpointKind, options);
+  // Optional cognitive telemetry: the opt-in field is validated and never forwarded upstream.
+  const telemetry = takeTelemetryOptions(requested);
+  if (telemetry.kind === 'invalid') return context.json({ error: telemetry.error }, 400);
+  const route = telemetry.kind === 'present' ? telemetry.route : requested;
+  const telemetryPlan = telemetry.kind === 'present' ? telemetry.plan : undefined;
+  // Extra stability samples are reserved and billed like the answer itself.
+  const sampleFactor = 1 + (telemetryPlan?.stabilitySamples ?? 0);
 
   const clientKey = context.get('clientApiKey');
   let quotaWarnings: string[] = [];
@@ -595,7 +660,7 @@ async function executeRoute(
     const maxOutput = allowance.kind === 'none' ? 0 : allowance.kind === 'explicit' ? allowance.tokens : 4096;
     const completions = Number(rawBody?.n ?? 1);
     if (!Number.isSafeInteger(completions) || completions < 1 || completions > 128) return context.json({ error: 'Invalid completion count' }, 400);
-    const tokenReservation = Buffer.byteLength(route.requestBodyText ?? "") + maxOutput * completions;
+    const tokenReservation = (Buffer.byteLength(route.requestBodyText ?? "") + maxOutput * completions) * sampleFactor;
     const quota = await reserveClientQuota(context, route, tokenReservation);
     if (quota instanceof Response) return quota;
     quotaReservationId = quota.reservationId;
@@ -652,12 +717,14 @@ async function executeRoute(
     return context.json({ error: decision.denialReason }, 403);
   }
 
-  const cachePlan = planResponseCache(route, clientKey?.id);
+  // A telemetry request measures a fresh answer, so it neither reads nor fills the cache.
+  const cachePlan = telemetryPlan ? undefined : planResponseCache(route, clientKey?.id);
   const cached = cachePlan?.lookup ? lookupCachedResponse(cachePlan.key) : undefined;
   if (cached) return answerFromCache(route, trace.traceId, cached, quotaWarnings, startedAt);
 
   const deadlineMs = attemptDeadline(startedAt, loadEnv().EMBERPATH_REQUEST_DEADLINE_MS, attribution.execution);
-  const executionResult = await runExecutionWithFailover(route, decision, providers, trace.traceId, deadlineMs);
+  const logprobsRouting = telemetryPlan ? new LogprobsRouting(telemetryPlan) : undefined;
+  const executionResult = await runExecutionWithFailover(route, decision, providers, trace.traceId, deadlineMs, logprobsRouting);
   const provider = executionResult.provider;
   const execution = executionResult.execution;
   const retrySignal = (status: number) => retrySignalFor({
@@ -704,7 +771,9 @@ async function executeRoute(
   }
   responseHeaders.set(RETRY_HEADER, retrySignal(execution.response.status));
   const contentType = execution.response.headers.get('content-type') ?? '';
+  const answeredModel = execution.providerModel ?? decision.targetModel ?? route.model;
   if (execution.tracePromise) {
+    noteStreamedSignals(telemetryPlan, trace.traceId, route, provider, answeredModel, responseHeaders);
     const response = new Response(execution.response.body, {
       status: execution.response.status,
       headers: responseHeaders,
@@ -755,6 +824,7 @@ async function executeRoute(
   }
 
   if (execution.response.body && contentType.includes('text/event-stream')) {
+    noteStreamedSignals(telemetryPlan, trace.traceId, route, provider, answeredModel, responseHeaders);
     const observed = observeStream(execution.response.body, loadEnv().MAX_TRACE_BODY_BYTES);
     void observed.completed.then(async ({ text, firstByteMs, errored, bytesReceived, truncated, usage: streamUsage }) => {
       if (firstByteMs !== undefined) {
@@ -810,8 +880,32 @@ async function executeRoute(
     });
   }
 
-  const responseText = await execution.response.text();
-  const usage = execution.usage ?? estimateUsage(route, responseText, execution.reasoningText);
+  const upstreamText = await execution.response.text();
+  const usage = execution.usage ?? estimateUsage(route, upstreamText, execution.reasoningText);
+  let responseText = upstreamText;
+  let supplementalUsage: Parameters<typeof finalizeTrace>[0]['supplementalUsage'];
+  if (telemetryPlan) {
+    const measured = await measureCognitiveSignals({
+      plan: telemetryPlan,
+      traceId: trace.traceId,
+      route,
+      sampleRoute: withResolvedRouteModel(route, decision.targetModel),
+      provider,
+      providerModel: answeredModel,
+      responseOk: execution.response.ok,
+      responseText: upstreamText,
+      usage: execution.usage,
+      reasoningText: execution.reasoningText,
+      logprobs: logprobsRouting!.outcome(provider.id),
+      deadlineMs,
+      estimate: (body) => estimateUsage(route, body),
+    });
+    responseText = measured.responseText;
+    supplementalUsage = measured.supplementalUsage;
+    responseHeaders.set(SIGNALS_HEADER, measured.attached ? 'attached' : 'unavailable');
+    if (measured.attached) responseHeaders.delete('content-length');
+    await recordCognitiveSignals(trace.traceId, measured.envelope);
+  }
   if (cachePlan?.store) {
     const providerModel = execution.providerModel ?? decision.targetModel ?? route.model;
     const stored = storeCachedResponse(cachePlan.key, {
@@ -840,6 +934,7 @@ async function executeRoute(
     responseBody: responseText,
     reasoningBody: execution.reasoningText,
     responseMeta: { contentType },
+    supplementalUsage,
   });
 
   requestDuration.observe({
