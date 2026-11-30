@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [2.13.0] - 2026-11-30
+
+- No database migration; a Hive suite upgrade does not need `--allow-migrations` for Emberpath. Requests without `emberpath_telemetry` behave exactly as in 2.12.0.
 
 ### Added
 
