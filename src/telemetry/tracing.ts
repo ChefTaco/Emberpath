@@ -8,6 +8,7 @@ import { loadEnv } from '../config/env.js';
 import type { RouteDecision } from '../providers/types.js';
 import type { DecisionsRequestSummary } from '../decisions-api/schema.js';
 import { storedExecution, type InboundAttribution } from './execution-attribution.js';
+import type { CognitiveSignalsEnvelope, SupplementalUsage } from './cognitive-signals.js';
 
 export interface UsageSnapshot {
   inputTokens?: number | undefined;
@@ -74,7 +75,9 @@ export type TraceEventInput =
   | { type: 'request.aborted'; phase: 'execution'; message: string; data: { during: 'backoff'; providerId: string; attempt: number } }
   | { type: 'route.denied'; phase: 'routing'; message: string }
   | { type: 'cache.hit'; phase: 'execution'; message: string; data: { sourceTraceId: string; providerId: string } }
-  | { type: 'provider.ineligible'; phase: 'routing'; message: string; data: { provider: string; backend?: string | undefined } };
+  | { type: 'provider.ineligible'; phase: 'routing'; message: string; data: { provider: string; backend?: string | undefined } }
+  | { type: 'telemetry.logprobs_rejected'; phase: 'execution'; message: string; data: { providerId: string; status: number } }
+  | { type: 'telemetry.cognitive_signals'; phase: 'execution'; message: string; data: CognitiveSignalsEnvelope };
 
 export interface FinalizeTraceInput {
   traceId: string;
@@ -96,6 +99,11 @@ export interface FinalizeTraceInput {
   pricing?: 'input-and-output' | 'input-only' | undefined;
   /** No provider produced an answer (all failed, none available): settle the quota reservation at zero. */
   noProviderAnswer?: boolean | undefined;
+  /**
+   * Tokens spent beside the answer (cognitive-telemetry stability samples). Charged to the
+   * client key's quota and spend with the answer; `usage` stays the answer's own.
+   */
+  supplementalUsage?: SupplementalUsage | undefined;
 }
 
 export function shouldCaptureTraceBodies(metadataJson: string | null | undefined): boolean {
@@ -191,10 +199,19 @@ export async function finalizeTrace(input: FinalizeTraceInput): Promise<void> {
   const prices = safeJsonParse<{ inputCostPerMillionTokens?: number; outputCostPerMillionTokens?: number }>(provider?.capabilityJson, {});
   const known = !input.estimatedUsage && [prices.inputCostPerMillionTokens, prices.outputCostPerMillionTokens, input.usage?.inputTokens, input.usage?.outputTokens].every((value) => typeof value === 'number' && Number.isFinite(value) && value >= 0) && typeof prices.inputCostPerMillionTokens === 'number' && typeof prices.outputCostPerMillionTokens === 'number' && typeof input.usage?.inputTokens === 'number' && typeof input.usage?.outputTokens === 'number';
   const inputOnlyKnown = input.pricing === 'input-only' && !input.estimatedUsage && typeof prices.inputCostPerMillionTokens === 'number' && Number.isFinite(prices.inputCostPerMillionTokens) && prices.inputCostPerMillionTokens >= 0 && typeof input.usage?.inputTokens === 'number' && Number.isFinite(input.usage.inputTokens) && input.usage.inputTokens >= 0;
-  const costUsd = input.pricing === 'input-only'
+  const answerCostUsd = input.pricing === 'input-only'
     ? inputOnlyKnown ? (input.usage!.inputTokens! * prices.inputCostPerMillionTokens!) / 1_000_000 : undefined
     : known ? (input.usage!.inputTokens! * prices.inputCostPerMillionTokens! + input.usage!.outputTokens! * prices.outputCostPerMillionTokens!) / 1_000_000 : undefined;
-  await sqliteWrite(() => quotaLedger().settle(input.traceId, input.outcome === TraceOutcome.DENIED || input.noProviderAnswer ? 0 : input.estimatedUsage ? undefined : input.usage?.totalTokens, { ...(costUsd !== undefined ? { costUsd, source: 'operator-declared-provider-prices' } : {}), estimated: input.estimatedUsage ?? input.usage?.totalTokens === undefined }));
+  const supplemental = input.supplementalUsage;
+  // An estimated supplement leaves the cost unknown and keeps the reservation, like estimated answer usage.
+  const supplementalCostUsd = !supplemental ? 0
+    : !supplemental.estimated && typeof prices.inputCostPerMillionTokens === 'number' && typeof prices.outputCostPerMillionTokens === 'number'
+      ? (supplemental.inputTokens * prices.inputCostPerMillionTokens + supplemental.outputTokens * prices.outputCostPerMillionTokens) / 1_000_000
+      : undefined;
+  const costUsd = answerCostUsd !== undefined && supplementalCostUsd !== undefined ? answerCostUsd + supplementalCostUsd : undefined;
+  const answerTokens = input.estimatedUsage ? undefined : input.usage?.totalTokens;
+  const settledTokens = answerTokens === undefined || supplemental?.estimated ? undefined : answerTokens + (supplemental?.totalTokens ?? 0);
+  await sqliteWrite(() => quotaLedger().settle(input.traceId, input.outcome === TraceOutcome.DENIED || input.noProviderAnswer ? 0 : settledTokens, { ...(costUsd !== undefined ? { costUsd, source: 'operator-declared-provider-prices' } : {}), estimated: (input.estimatedUsage ?? input.usage?.totalTokens === undefined) || supplemental?.estimated === true }));
   const env = loadEnv();
   const responseBodyHandle = captureBodies && env.CAPTURE_RESPONSE_BODIES && input.responseBody
     ? await storeBody(input.traceId, 'response', 'text/plain', input.responseBody)

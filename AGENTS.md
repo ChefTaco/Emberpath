@@ -17,8 +17,8 @@ Read AGENTS.local.md when present; never copy it into tracked content.
 - `prisma/schema.prisma`; `src/storage/generated-sqlite-schema.ts` is generated from it.
 - `contracts/oathweave.openapi.json` feeds the generated `src/contracts/ui-api.generated.ts`.
 - `tests` (Vitest; `tests/e2e` is Playwright), `scripts` (deploy, smoke, eval, codegen,
-  privacy), `docs` (Oathweave sign-in, routing contract, TypeSafe notes, `openapi.json`),
-  `tooling/release` (vendored release and recovery engine).
+  privacy), `docs` (Oathweave sign-in, routing contract, TypeSafe notes, cognitive signals,
+  `openapi.json`), `tooling/release` (vendored release and recovery engine).
 
 ## Checks
 
