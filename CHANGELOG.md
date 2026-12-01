@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.13.1] - 2026-12-01
+
+- No database migration and no setting changes; a Hive suite upgrade does not need `--allow-migrations` for Emberpath. Behaves exactly as 2.13.0.
+
+### Security
+
+- The container image and the package lock carry `cross-spawn` 7.1.2 instead of 7.0.6,
+  removing GHSA-ghv9-86vm-4v8m (CVE-2026-137199: command injection when spawning batch files
+  on Windows, fixed in 7.1.0). It arrives through Prisma (`prisma` → `@prisma/dev` →
+  `foreground-child`), whose range already allows 7.1.x, so only the lock changed. The Linux
+  image was not exploitable, but it shipped the flagged package version.
+
 ## [2.13.0] - 2026-11-30
 
 - No database migration; a Hive suite upgrade does not need `--allow-migrations` for Emberpath. Requests without `emberpath_telemetry` behave exactly as in 2.12.0.
