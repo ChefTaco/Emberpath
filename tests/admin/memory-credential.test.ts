@@ -7,6 +7,13 @@ import { SignJWT } from 'jose';
 
 // Emberpath's console Memory routes against a stand-in Oathweave token endpoint and
 // a stand-in HiveMem that, like the real one, refuses expired or revoked tokens.
+//
+// The clock is controlled: only Date is faked, and it moves only when a test advances it.
+// The 6 s tokens below sit just 1 s above the 5 s expiry margin, and `exp` has whole-second
+// precision. On the wall clock, a token issued late in a second and received after the next
+// second began had less than the margin left, so Emberpath refused it as already expiring and
+// backed off (a 503), and the following tests failed with it. Frozen at a whole second, every
+// expiry, margin and back-off window below is exact.
 const clientId = 'fake-emberpath-hivemem';
 const clientSecret = 'fake-hivemem-client-secret-0123456789abcdef';
 const jwt = (claims: Record<string, unknown>) =>
@@ -38,6 +45,8 @@ let cookie = '';
 const staticToken = jwt({ sub: 'fake-router', role: 'admin', exp: Math.floor(Date.now() / 1000) - 60 });
 
 beforeAll(async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Math.ceil(Date.now() / 1000) * 1000);
   const oathweave = await listen(createHttpsServer({ cert: tls.cert, key: tls.key }, async (request, response) => {
     const form = new URLSearchParams(await body(request));
     response.setHeader('content-type', 'application/json');
@@ -81,13 +90,15 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   for (const name of ['HIVEMEM_INTERNAL_URL', 'HIVE_IAM_INTERNAL_URL', 'HIVE_ROUTER_IAM_CA_CERT_PATH', 'EMBERPATH_HIVEMEM_CLIENT_ID', 'EMBERPATH_HIVEMEM_CLIENT_SECRET', 'HIVE_ROUTER_MEMORY_PROXY_TOKEN']) delete process.env[name];
   await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
   tls.cleanup();
 });
 
-const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Lets `ms` pass on the controlled clock (Emberpath, HiveCommon and both stand-ins read Date). */
+const advance = (ms: number) => vi.setSystemTime(Date.now() + ms);
 const queue = async () => {
   const response = await app.request('/api/memory/queue', { headers: { cookie } });
   return { status: response.status, body: await response.json() as { served?: number | string; error?: string } };
@@ -104,19 +115,19 @@ describe('console Memory routes with the self-renewing HiveMem credential', () =
   });
 
   it('fetch the next token on their own, and retry once with a new token when HiveMem refuses the current one', async () => {
-    await pause(5_100); // past the window in which a refused token counts as misconfiguration
+    advance(5_100); // past the window in which a refused token counts as misconfiguration
     lifetimeSeconds = 6;
     revoked.add(1);
     expect(await queue()).toMatchObject({ status: 200, body: { served: 2 } });
-    await pause(1_500); // token 2 is now within its expiry margin
+    advance(1_500); // token 2 is now within its expiry margin
     expect(await queue()).toMatchObject({ status: 200, body: { served: 3 } });
     lifetimeSeconds = 300;
-    await pause(1_500);
+    advance(1_500);
     expect(await queue()).toMatchObject({ status: 200, body: { served: 4 } });
-  }, 15_000);
+  });
 
   it('back off instead of fetching per request when a fresh token is refused, then recover', async () => {
-    await pause(5_100);
+    advance(5_100);
     const current = Number((await queue()).body.served);
     revoked.add(current);
     expect(await queue()).toMatchObject({ status: 200, body: { served: current + 1 } });
@@ -127,21 +138,21 @@ describe('console Memory routes with the self-renewing HiveMem credential', () =
     const fetched = issued;
     expect((await queue()).status).toBe(503);
     expect(issued).toBe(fetched);
-    await pause(5_100);
+    advance(5_100);
     expect(await queue()).toMatchObject({ status: 200, body: { served: current + 2 } });
-  }, 20_000);
+  });
 
   it('ride out an Oathweave outage on the current token and recover without intervention', async () => {
     oathweaveUp = false;
     const current = Number((await queue()).body.served);
-    await pause(5_100);
+    advance(5_100);
     expect(await queue()).toMatchObject({ status: 200, body: { served: current } });
     revoked.add(current);
     const down = await queue();
     expect(down.status).toBe(503);
     expect(down.body.error).toMatch(/unavailable/u);
     oathweaveUp = true;
-    await pause(5_100);
+    advance(5_100);
     expect(await queue()).toMatchObject({ status: 200, body: { served: current + 1 } });
-  }, 20_000);
+  });
 });
