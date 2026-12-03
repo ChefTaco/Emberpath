@@ -2,6 +2,7 @@
 // endpoints (EMBERPATH_PASSWORD_RELAY is off by default).
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose';
+import { OATHWEAVE_JWKS_MAX_BYTES } from '@hivemagnus/hive-common/oathweave';
 
 const ISSUER = 'https://identity.example.com/api/oathweave';
 const JWKS_URL = 'https://identity.example.com/api/oathweave/oauth/jwks';
@@ -35,6 +36,8 @@ const keys = await generateKeyPair('RS256', { extractable: true });
 const other = await generateKeyPair('RS256');
 const jwks = { keys: [{ ...await exportJWK(keys.publicKey), kid: 'k1', alg: 'RS256', use: 'sig' }] };
 let jwksAvailable = true;
+/** When set, what the JWKS endpoint answers instead of the key set. */
+let jwksAnswer: (() => Response) | undefined;
 
 const now = () => Math.floor(Date.now() / 1000);
 let nonce = '';
@@ -67,12 +70,13 @@ beforeEach(() => {
   forgetStepUpChallenges();
   nonce = '';
   jwksAvailable = true;
+  jwksAnswer = undefined;
   identity.authenticatedAt = Date.now() - 60 * 60_000; // signed in an hour ago
   vi.spyOn(prisma.adminUser, 'findUnique').mockResolvedValue(user);
   vi.spyOn(prisma.auditEvent, 'create').mockResolvedValue({} as never);
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    if (url === JWKS_URL && jwksAvailable) return Response.json(jwks);
+    if (url === JWKS_URL && jwksAvailable) return jwksAnswer ? jwksAnswer() : Response.json(jwks);
     throw new Error('Unexpected outbound request to ' + url);
   });
 });
@@ -206,6 +210,32 @@ describe('POST /api/auth/step-up', () => {
     const response = await stepUp(proof(undefined, other.privateKey));
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({ error: 'REAUTH_UNAVAILABLE' });
+  });
+
+  it('answers 503 for an oversized or malformed key set, and accepts the proof once a key set is served', async () => {
+    const env = loadEnv();
+    // Another audience list makes a verifier that holds no keys yet, so each proof fetches them.
+    env.EMBERPATH_STEP_UP_AUDIENCES = 'hivexui-key-set-bound';
+    try {
+      const valid = proof(() => claims({ aud: 'hivexui-key-set-bound' }));
+      const oversized = JSON.stringify({ ...jwks, padding: 'x'.repeat(OATHWEAVE_JWKS_MAX_BYTES) });
+      const refused: Array<() => Response> = [
+        () => new Response(oversized, { headers: { 'content-type': 'application/json' } }),
+        () => new Response('<html>Bad gateway</html>', { headers: { 'content-type': 'text/html' } }),
+        () => Response.json({ keys: 'none' }),
+      ];
+      for (const answer of refused) {
+        jwksAnswer = answer;
+        const response = await stepUp(valid);
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({ error: 'REAUTH_UNAVAILABLE', reason: 'jwks_unavailable', message: 'Oathweave keys are unavailable; try again.' });
+        expect((await sensitiveWrite()).status).toBe(403);
+      }
+      jwksAnswer = undefined;
+      expect((await stepUp(valid)).status).toBe(200);
+    } finally {
+      delete env.EMBERPATH_STEP_UP_AUDIENCES;
+    }
   });
 
   it('does not lock a person out after refused proofs', async () => {
