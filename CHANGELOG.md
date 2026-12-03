@@ -86,8 +86,19 @@
   does. OS-mode operators and full-access roles are unaffected; an Oathweave-relayed session
   without that permission gets `403`.
 
+- **Client request headers sent to providers are an allowlist.** Emberpath used to forward
+  every request header except credentials, hop-by-hop and forwarding headers. It now
+  forwards only known ones (content negotiation, `user-agent`, idempotency keys, trace
+  context, `x-request-id`, the OpenAI, Anthropic and OpenRouter option headers and the SDKs'
+  `x-stainless-*` headers; the README lists them). A client that relies on another header
+  reaching its provider needs that name in `EMBERPATH_UPSTREAM_REQUEST_HEADER_ALLOW`, or
+  `EMBERPATH_UPSTREAM_REQUEST_HEADERS=passthrough` for the old behaviour.
+
 ### Security
 
+- Headers that a proxy or identity layer in front of Emberpath adds to a request (a signed-in
+  user name, an internal tenant) were forwarded to the provider with everything else that was
+  not on a short list of refused names. Only known request headers are forwarded now.
 - The `/api-docs/*` paths answered any signed-in admin session, without the permission that
   `/api/docs/*` asks for. Both now go through the same permission check.
 - The masked form of a stored provider secret showed its first and last four characters

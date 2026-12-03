@@ -355,6 +355,52 @@ describe('default per-key in-flight limit', () => {
   });
 });
 
+describe('client request headers', () => {
+  const sentHeaders = async (): Promise<Headers> => {
+    let seen = new Headers();
+    upstreams.set(PRIMARY, (init) => { seen = new Headers(init.headers); return completion('ok'); });
+    const response = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${clientKey}`, 'content-type': 'application/json', 'user-agent': 'fixture-client/1.0',
+        'openai-beta': 'assistants=v2', 'idempotency-key': 'fixture-1', 'x-auth-request-user': 'someone', 'x-custom': 'value',
+      },
+      body: JSON.stringify({ model: 'synthetic-model', messages: [{ role: 'user', content: 'hello' }] }),
+    });
+    expect(response.status).toBe(200);
+    return seen;
+  };
+
+  it('reach the provider only when they are known, never the caller\'s key', async () => {
+    const seen = await sentHeaders();
+    expect(seen.get('user-agent')).toBe('fixture-client/1.0');
+    expect(seen.get('openai-beta')).toBe('assistants=v2');
+    expect(seen.get('idempotency-key')).toBe('fixture-1');
+    expect(seen.get('content-type')).toBe('application/json');
+    for (const name of ['x-auth-request-user', 'x-custom', 'authorization']) expect(seen.get(name), name).toBeNull();
+  });
+
+  it('can be extended by name or passed through as before', async () => {
+    const env = loadEnv();
+    env.EMBERPATH_UPSTREAM_REQUEST_HEADER_ALLOW = 'X-Custom';
+    try {
+      const seen = await sentHeaders();
+      expect(seen.get('x-custom')).toBe('value');
+      expect(seen.get('x-auth-request-user')).toBeNull();
+    } finally {
+      env.EMBERPATH_UPSTREAM_REQUEST_HEADER_ALLOW = '';
+    }
+    env.EMBERPATH_UPSTREAM_REQUEST_HEADERS = 'passthrough';
+    try {
+      const seen = await sentHeaders();
+      expect(seen.get('x-auth-request-user')).toBe('someone');
+      expect(seen.get('authorization')).toBeNull();
+    } finally {
+      env.EMBERPATH_UPSTREAM_REQUEST_HEADERS = 'allowlist';
+    }
+  });
+});
+
 describe('upstream response headers', () => {
   const upstreamHeaders = {
     server: 'upstream-server/1.0',

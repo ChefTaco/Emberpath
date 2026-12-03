@@ -1,3 +1,5 @@
+import { loadEnv } from '../config/env.js';
+
 const SENSITIVE_HEADER_NAMES = new Set([
   'authorization',
   'cookie',
@@ -45,15 +47,67 @@ const SUITE_INTERNAL_HEADER_NAMES = new Set([
   'x-hive-retry',
 ]);
 
-export function shouldForwardClientHeader(name: string): boolean {
+/**
+ * Client request headers a provider is given as they are: content negotiation, the client's
+ * own name, idempotency and trace context, and the options of the provider APIs Emberpath
+ * speaks. Everything else a client (or a proxy in front of Emberpath) adds stays inside.
+ */
+const CLIENT_REQUEST_HEADER_ALLOWLIST = new Set([
+  'accept',
+  'accept-language',
+  'anthropic-beta',
+  'anthropic-version',
+  'cache-control',
+  'content-type',
+  'http-referer',
+  'idempotency-key',
+  'openai-beta',
+  'openai-organization',
+  'openai-project',
+  'traceparent',
+  'tracestate',
+  'user-agent',
+  'x-client-request-id',
+  'x-idempotency-key',
+  'x-request-id',
+  'x-title',
+]);
+
+/** Allowed by prefix: the metadata headers the OpenAI and Anthropic SDKs send. */
+const CLIENT_REQUEST_HEADER_PREFIX_ALLOWLIST = ['x-stainless-'];
+
+export interface ClientHeaderPolicy {
+  /** `allowlist` forwards only known headers; `passthrough` forwards all but the ones that are never forwarded. */
+  mode: 'allowlist' | 'passthrough';
+  /** Extra header names (lowercase) forwarded in `allowlist` mode. */
+  extra?: ReadonlySet<string>;
+}
+
+function clientHeaderPolicy(): ClientHeaderPolicy {
+  const env = loadEnv();
+  return { mode: env.EMBERPATH_UPSTREAM_REQUEST_HEADERS, extra: parseHeaderNameList(env.EMBERPATH_UPSTREAM_REQUEST_HEADER_ALLOW) };
+}
+
+/**
+ * Whether a client's request header goes to the provider. Credentials, hop-by-hop headers,
+ * proxy headers a client could forge, suite-internal headers and the routing trait never do,
+ * in either mode and whatever the extra list says. Beyond that, `allowlist` mode (the
+ * default) forwards only the headers above and the operator's extra names.
+ */
+export function shouldForwardClientHeader(name: string, policy: ClientHeaderPolicy = clientHeaderPolicy()): boolean {
   const lower = name.toLowerCase();
-  return !isSensitiveHeaderName(lower)
-    && !HOP_BY_HOP_HEADER_NAMES.has(lower)
-    && !CLIENT_CONTROLLED_PROXY_HEADER_NAMES.has(lower)
-    && !SUITE_INTERNAL_HEADER_NAMES.has(lower)
-    && lower !== 'host'
-    && lower !== 'x-hive-routing-trait'
-    && lower !== 'x-routing-trait';
+  const neverForwarded = isSensitiveHeaderName(lower)
+    || HOP_BY_HOP_HEADER_NAMES.has(lower)
+    || CLIENT_CONTROLLED_PROXY_HEADER_NAMES.has(lower)
+    || SUITE_INTERNAL_HEADER_NAMES.has(lower)
+    || lower === 'host'
+    || lower === 'x-hive-routing-trait'
+    || lower === 'x-routing-trait';
+  if (neverForwarded) return false;
+  if (policy.mode === 'passthrough') return true;
+  return CLIENT_REQUEST_HEADER_ALLOWLIST.has(lower)
+    || CLIENT_REQUEST_HEADER_PREFIX_ALLOWLIST.some((prefix) => lower.startsWith(prefix))
+    || policy.extra?.has(lower) === true;
 }
 
 export function shouldCopyResponseHeader(name: string): boolean {

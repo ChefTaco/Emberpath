@@ -212,6 +212,12 @@ export const envSchema = z.object({
   // `passthrough` (every header except hop-by-hop ones and cookies, the 2.7.0 behaviour).
   EMBERPATH_UPSTREAM_RESPONSE_HEADERS: z.enum(['allowlist', 'passthrough']).default('allowlist'),
   EMBERPATH_UPSTREAM_RESPONSE_HEADER_ALLOW: z.string().default(''),
+  // Client request headers forwarded to providers: `allowlist` (content negotiation, user
+  // agent, idempotency, trace context and the provider APIs' own option headers) or
+  // `passthrough` (every header except credentials, hop-by-hop, proxy and suite-internal
+  // ones, the behaviour before this setting).
+  EMBERPATH_UPSTREAM_REQUEST_HEADERS: z.enum(['allowlist', 'passthrough']).default('allowlist'),
+  EMBERPATH_UPSTREAM_REQUEST_HEADER_ALLOW: z.string().default(''),
   OTEL_EXPORTER_OTLP_ENDPOINT: optionalUrlSchema,
   PROMETHEUS_PREFIX: z.string().default('hive_router_'),
   DEFAULT_TRACE_RETENTION_DAYS: z.coerce.number().int().min(1).default(7),
