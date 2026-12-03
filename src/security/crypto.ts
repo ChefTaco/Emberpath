@@ -76,16 +76,23 @@ export function decryptText(cipherText: string): string {
   return decrypted.toString('utf8');
 }
 
+/** Fixed width, so the mask does not give the secret's length away. */
+const MASK = '********';
+
+/**
+ * A secret for display: enough of its ends to recognise it, never more than a quarter of it.
+ * Nothing of a secret shorter than 16 characters is shown; from 16 the last characters, and
+ * from 20 some of the first, up to four at each end for 32 characters or more.
+ */
 export function maskSecret(value: string | null | undefined): string | null {
   if (!value) {
     return null;
   }
 
-  if (value.length <= 8) {
-    return '*'.repeat(value.length);
-  }
-
-  return `${value.slice(0, 4)}${'*'.repeat(Math.max(4, value.length - 8))}${value.slice(-4)}`;
+  const shown = value.length < 16 ? 0 : Math.min(8, Math.floor(value.length / 4));
+  const tail = Math.min(4, shown);
+  const head = shown - tail;
+  return `${value.slice(0, head)}${MASK}${tail > 0 ? value.slice(-tail) : ''}`;
 }
 
 /** SHA-256 of the UTF-8 text as lowercase hex (the suite's shared helper). */

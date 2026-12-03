@@ -551,7 +551,9 @@ browser-issuer tokens. The suite controller sets these; see
 out keeps the stored secret.
 
 - **Reads hide credentials.** `GET /api/providers` returns `hasAuthSecret` and
-  a masked `authSecretMasked`, never the secret. Default headers are returned in
+  a masked `authSecretMasked`, never the secret. The mask shows at most a quarter
+  of the secret (up to four characters at each end) and nothing of a secret
+  shorter than 16 characters. Default headers are returned in
   clear only when they are known to be harmless (`anthropic-version`,
   `HTTP-Referer`, `X-Title`, `User-Agent` and similar). Every other value comes
   back as `[redacted]` and its name is listed in `redactedDefaultHeaders`. Send

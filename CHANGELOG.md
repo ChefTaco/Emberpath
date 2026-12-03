@@ -77,8 +77,15 @@
   classified as before. Only installations with `HIVE_TYPESAFE_AI_KEY` or
   `HIVE_ROUTER_OPENROUTER_KEY` set are affected.
 
+- `authSecretMasked` (and the Codex `accountIdMasked`) show less: at most a quarter of the
+  value, up to four characters at each end, nothing of a value shorter than 16 characters,
+  and always eight asterisks, whatever the length. A UI that shows the mask needs no change.
+
 ### Security
 
+- The masked form of a stored provider secret showed its first and last four characters
+  whatever its length, which was most of a short secret, and its exact length. It now shows
+  at most a quarter of the secret and a fixed-width mask.
 - With the shadow decision model on, the prompt of every text request was sent to the
   decision service, also for a client key restricted to certain providers or set to keep
   bodies out of traces. Such keys are now left out.
