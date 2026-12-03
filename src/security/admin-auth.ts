@@ -7,7 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { configuredOathweaveVerifier, linkedLocalId, parseAccountLinks } from './admin-identity.js';
 import { loadEnv } from '../config/env.js';
 import { expandAdminPermissions } from './admin-permissions.js';
-import { authenticateIamOidcUser, type IamMfaRequired, type IamSignInOptions } from './iam-oidc.js';
+import { authenticateIamOidcUser, endIamOperatorSession, type IamMfaRequired, type IamOperatorSession, type IamSignInOptions } from './iam-oidc.js';
+import { forgetOperatorSubject, rememberOperatorSubject } from './iam-operator-token.js';
 import { EXTERNALLY_MANAGED_PASSWORD_HASH, authenticateOsUser, isAllowedAdminUser } from './os-auth.js';
 import { prisma } from '../storage/client.js';
 import type { AppVariables } from '../types/app.js';
@@ -26,10 +27,20 @@ export interface AuthenticatedAdmin {
   authenticatedAt?: number;
   /** Direct resource credentials cannot invoke retained suite proxy/coordinator APIs. */
   resourceAuthorization?: boolean;
+  /**
+   * Only on the result of a fresh iam-oidc sign-in: the Oathweave session it opened.
+   * `createAdminSession` keeps it on the server for the admin session it creates.
+   */
+  iamOperatorSession?: IamOperatorSession;
 }
 
 function getJwtSecret(): Uint8Array {
   return new TextEncoder().encode(loadEnv().HIVE_ROUTER_SECRET);
+}
+
+/** End an Oathweave session nobody will use; never lets a sign-in or sign-out fail. */
+function endOperatorSession(session: IamOperatorSession): void {
+  void endIamOperatorSession(session).catch(() => undefined);
 }
 
 
@@ -46,6 +57,9 @@ export async function createAdminSession(principal: AuthenticatedAdmin, context:
       userAgent: context.req.header('user-agent') ?? null,
     },
   });
+  // The operator's Oathweave session stays on the server, tied to this admin session and never
+  // in the cookie. Identity administration exchanges it for a token that acts for this person.
+  if (principal.iamOperatorSession) rememberOperatorSubject(sessionId, principal.iamOperatorSession, expiresAt.getTime(), endOperatorSession);
 
   const permissions = expandAdminPermissions(principal.authMode, principal.roles, principal.permissions);
   const token = await new SignJWT({ sid: sessionId, username: principal.user.username, roles: principal.roles, permissions, authMode: principal.authMode, ...(principal.iamSubject ? { iamSub: principal.iamSubject } : {}) })
@@ -75,6 +89,8 @@ export async function destroyAdminSession(context: Context<{ Variables: AppVaria
           where: { sessionId },
           data: { revokedAt: new Date() },
         });
+        const operatorSession = forgetOperatorSubject(sessionId);
+        if (operatorSession) endOperatorSession(operatorSession);
       }
     } catch {
       // Ignore invalid cookies during logout.
@@ -95,12 +111,13 @@ export async function authenticateAdmin(
 ): Promise<AuthenticatedAdmin | IamMfaRequired | null> {
   const env = loadEnv();
   if (env.HIVE_ROUTER_AUTH_MODE === 'iam-oidc') {
-    const iamUser = await authenticateIamOidcUser(username, password, env, options);
+    const iamUser = await authenticateIamOidcUser(username, password, env, { ...options, keepSession: true });
     if (iamUser && 'mfaRequired' in iamUser) {
       // Only the allowlist decides who may continue; do not reveal more to anyone else.
       return isAllowedAdminUser(username) ? iamUser : null;
     }
     if (!iamUser || !isAllowedAdminUser(iamUser.username)) {
+      if (iamUser?.operatorSession) endOperatorSession(iamUser.operatorSession);
       return null;
     }
 
@@ -121,6 +138,7 @@ export async function authenticateAdmin(
       permissions: expandAdminPermissions('iam-oidc', iamUser.roles, iamUser.permissions),
       authMode: 'iam-oidc',
       iamSubject: iamUser.subject,
+      ...(iamUser.operatorSession ? { iamOperatorSession: iamUser.operatorSession } : {}),
     };
   }
 
