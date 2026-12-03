@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ConfigError, inspectEnv, parseEnv, envSchema } from '../../src/config/env.js';
+import { ConfigError, hiveMemInternalUrlProblem, inspectEnv, parseEnv, envSchema } from '../../src/config/env.js';
 import { buildEnvSchemaDocument, routerEnvCatalog } from '../../src/config/env-catalog.js';
 
 const secret = 'test-secret-0123456789abcdef0123456789';
@@ -129,6 +129,25 @@ describe('configuration errors', () => {
     const { problems } = inspectEnv({ HIVE_ROUTER_SECRET: secret, ADMIN_PORT: '70000' });
     expect(problems[0]?.message).toMatch(/^ADMIN_PORT must be a TCP port between 1 and 65535\./u);
     expect(problems[0]?.message).not.toContain('70000');
+  });
+
+  it('refuses a plain-HTTP HiveMem address in production while a HiveMem credential is configured', () => {
+    const credential = { HIVE_ROUTER_MEMORY_PROXY_TOKEN: 'fixture-memory-proxy-token' };
+    const production = { HIVE_ROUTER_SECRET: secret, NODE_ENV: 'production', TLS_CERT_PATH: import.meta.filename, TLS_KEY_PATH: import.meta.filename };
+    const refused = inspectEnv({ ...production, ...credential, HIVEMEM_INTERNAL_URL: 'http://memory.example.com:18790' });
+    expect(refused.problems.map((problem) => problem.variable)).toEqual(['HIVEMEM_INTERNAL_URL']);
+    expect(refused.problems[0]?.message).toMatch(/must use HTTPS, or plain HTTP on a loopback address/u);
+    expect(refused.problems[0]?.message).not.toContain('memory.example.com');
+    // HTTPS, a loopback address, and an address no credential is sent to are all accepted.
+    for (const settings of [
+      { ...credential, HIVEMEM_INTERNAL_URL: 'https://memory.example.com:18790' },
+      { ...credential, HIVEMEM_INTERNAL_URL: 'http://127.0.0.1:18790' },
+      { ...credential },
+      { HIVEMEM_INTERNAL_URL: 'http://memory.example.com:18790' },
+    ]) expect(inspectEnv({ ...production, ...settings }).problems, JSON.stringify(settings)).toEqual([]);
+    // Outside production it starts (with a warning), so a development stack keeps working.
+    expect(inspectEnv({ HIVE_ROUTER_SECRET: secret, ...credential, HIVEMEM_INTERNAL_URL: 'http://memory.example.com:18790' }).problems).toEqual([]);
+    expect(hiveMemInternalUrlProblem({ ...credential, HIVEMEM_INTERNAL_URL: 'http://memory.example.com:18790', EMBERPATH_HIVEMEM_CLIENT_ID: undefined })).toBeDefined();
   });
 
   const hiveMemClient = { EMBERPATH_HIVEMEM_CLIENT_ID: 'fake-emberpath-hivemem', EMBERPATH_HIVEMEM_CLIENT_SECRET: 'fake-hivemem-client-secret-0123456789abcdef' };

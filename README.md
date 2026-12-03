@@ -409,7 +409,7 @@ sent upstream; `no-store` keeps it out of the cache.
 | `HIVE_ROUTER_OS_AUTH_COMMAND` | | Replaces `pamtester` with another command. Intended for tests and development. |
 | `EMBERPATH_TRUSTED_PROXIES` | `loopback` | Proxies in front of Emberpath whose `X-Forwarded-For` names the client: a comma- or space-separated list of IP addresses, CIDR ranges, host names (resolved through DNS, such as a Compose service), the presets `loopback`, `private` (RFC 1918 and IPv6 unique-local) and `linklocal`, and `none`. The header is read from the right only when the socket peer is listed, skipping further listed hops, so an address a caller wrote itself is never used. The result keys the sign-in throttle and, on the API listener, the failed key check limit (`EMBERPATH_KEY_CHECK_FAILURE_LIMIT`), is stored on the admin session and is the single `X-Forwarded-For` address sent to Oathweave and HiveMem. Behind Hive's ingress, list the ingress. |
 | `HIVE_ROUTER_CLI_TOKEN` | | Shared token required by `hive-router create-key` when set. |
-| `SEED_CLIENT_API_KEY` | | Optional client key inserted on first start. |
+| `SEED_CLIENT_API_KEY` | | Optional client key inserted on first start. It must be at least 32 characters (for example `openssl rand -hex 32`); a shorter value is not seeded and startup logs a warning. A key seeded earlier keeps working. |
 
 ### Oathweave (IAM) integration (optional)
 
@@ -436,7 +436,7 @@ These settings keep their Hive IAM names. For HiveXUI single sign-on see
 
 | Variable | Default | Description |
 |---|---|---|
-| `HIVEMEM_INTERNAL_URL` | `http://127.0.0.1:18790` | HiveMem base URL for the `/api/memory/*`, `/v1/*` and `/dashboard` proxies. |
+| `HIVEMEM_INTERNAL_URL` | `http://127.0.0.1:18790` | HiveMem base URL for the `/api/memory/*`, `/v1/*` and `/dashboard` proxies. While a HiveMem credential is configured (`HIVE_ROUTER_MEMORY_PROXY_TOKEN` or the Oathweave client below) it must be HTTPS, or plain HTTP on a loopback address: with `NODE_ENV=production` anything else stops startup, and otherwise logs a warning. |
 | `HIVEMEM_PUBLIC_URL` | `PUBLIC_ADMIN_URL` | HiveMem URL shown to users and agents. |
 | `HIVEMEM_CA_CERT_PATH` | | Certificate trusted for HiveMem HTTPS. |
 | `EMBERPATH_HIVEMEM_CLIENT_ID` / `EMBERPATH_HIVEMEM_CLIENT_SECRET` | | Oathweave machine client for HiveMem. Emberpath fetches short-lived client credentials tokens (audience `hivemem`) and renews them in-process before they expire. Set both or neither. |

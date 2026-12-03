@@ -2,6 +2,7 @@ import { OATHWEAVE_JWKS_MAX_STALE_MS } from '@hivemagnus/hive-common/oathweave';
 import { config as loadDotEnv } from 'dotenv';
 import { DEFAULT_TRUSTED_PROXIES, isValidTrustedProxies, TRUSTED_PROXIES_ERROR } from '../security/client-address.js';
 import { oathweaveTokenUrl, oathweaveTokenUrlProblem } from '../security/oathweave-service-token.js';
+import { endpointProblem } from '@hivemagnus/hive-common/oathweave';
 import { join, resolve } from 'node:path';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { z } from 'zod';
@@ -273,6 +274,21 @@ export const envSchema = z.object({
 
 export type Env = z.infer<typeof envSchema>;
 
+/** A seeded client key shorter than this is not created: it would be a guessable API key. */
+export const MIN_SEED_CLIENT_API_KEY_LENGTH = 32;
+
+/**
+ * Why Emberpath should not send its HiveMem credential to HIVEMEM_INTERNAL_URL, or undefined
+ * when it may (or holds no such credential): the admin token for `/api/memory/*` must travel
+ * over HTTPS, or plain HTTP on a loopback address. The value is never echoed.
+ */
+export function hiveMemInternalUrlProblem(env: Pick<Env, 'HIVEMEM_INTERNAL_URL' | 'HIVE_ROUTER_MEMORY_PROXY_TOKEN' | 'EMBERPATH_HIVEMEM_CLIENT_ID'>): string | undefined {
+  if (!env.HIVE_ROUTER_MEMORY_PROXY_TOKEN && !env.EMBERPATH_HIVEMEM_CLIENT_ID) return undefined;
+  return endpointProblem(env.HIVEMEM_INTERNAL_URL, { allowInsecureLoopback: true }) === undefined
+    ? undefined
+    : 'must use HTTPS, or plain HTTP on a loopback address such as 127.0.0.1, while a HiveMem credential is configured';
+}
+
 export interface ConfigProblem {
   /** The environment variable to fix. */
   variable: string;
@@ -396,6 +412,11 @@ export function inspectEnv(source: NodeJS.ProcessEnv = process.env): { env: Env 
   const iamTokenUrlProblem = env.HIVE_ROUTER_IAM_CLIENT_SECRET ? oathweaveTokenUrlProblem(oathweaveTokenUrl(env.HIVE_IAM_INTERNAL_URL)) : undefined;
   if (iamTokenUrlProblem) {
     add('HIVE_IAM_INTERNAL_URL', `HIVE_IAM_INTERNAL_URL ${iamTokenUrlProblem} while HIVE_ROUTER_IAM_CLIENT_SECRET is set, because Emberpath sends that client secret and sign-in passwords there. Point it at the Oathweave HTTPS endpoint (for example https://oathweave:4200) and trust its certificate with HIVE_ROUTER_IAM_CA_CERT_PATH or NODE_EXTRA_CA_CERTS.`);
+  }
+  // Refused in production; elsewhere startup logs a warning (see startServer).
+  const hiveMemUrlProblem = hiveMemInternalUrlProblem(env);
+  if (hiveMemUrlProblem && env.NODE_ENV === 'production') {
+    add('HIVEMEM_INTERNAL_URL', `HIVEMEM_INTERNAL_URL ${hiveMemUrlProblem}, because Emberpath sends its HiveMem admin credential there. Point it at the HiveMem HTTPS endpoint (for example https://hivemem:18790) and trust its certificate with HIVEMEM_CA_CERT_PATH.`);
   }
   if (env.HIVE_ROUTER_AUTH_MODE === 'iam-oidc' && !env.HIVE_ROUTER_IAM_CLIENT_SECRET) {
     add('HIVE_ROUTER_IAM_CLIENT_SECRET', 'HIVE_ROUTER_IAM_CLIENT_SECRET is required when HIVE_ROUTER_AUTH_MODE=iam-oidc. Set it to the hive-router client secret registered in Hive IAM (at least 24 characters), or use HIVE_ROUTER_AUTH_MODE=os.');

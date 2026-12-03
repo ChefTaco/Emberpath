@@ -94,8 +94,19 @@
   reaching its provider needs that name in `EMBERPATH_UPSTREAM_REQUEST_HEADER_ALLOW`, or
   `EMBERPATH_UPSTREAM_REQUEST_HEADERS=passthrough` for the old behaviour.
 
+- **`HIVEMEM_INTERNAL_URL` with a HiveMem credential.** With `NODE_ENV=production` and
+  `HIVE_ROUTER_MEMORY_PROXY_TOKEN` or `EMBERPATH_HIVEMEM_CLIENT_ID` set, Emberpath no longer
+  starts when `HIVEMEM_INTERNAL_URL` is plain HTTP to an address that is not loopback: point
+  it at HiveMem's HTTPS endpoint and trust its certificate with `HIVEMEM_CA_CERT_PATH`. The
+  default (`http://127.0.0.1:18790`), any HTTPS address and the Hive suite's value are
+  unaffected. Outside production the same configuration starts and logs a warning.
+- **`SEED_CLIENT_API_KEY` shorter than 32 characters is no longer seeded** on a first start
+  (startup logs a warning instead). A key that an earlier version seeded keeps working.
+
 ### Security
 
+- The HiveMem admin credential could be sent over plain HTTP to another host, and a short
+  `SEED_CLIENT_API_KEY` became a guessable client key. See the two upgrade notes above.
 - Headers that a proxy or identity layer in front of Emberpath adds to a request (a signed-in
   user name, an internal tenant) were forwarded to the provider with everything else that was
   not on a short list of refused names. Only known request headers are forwarded now.
