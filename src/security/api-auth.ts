@@ -5,6 +5,8 @@ import { safeJsonParse } from '../utils/json.js';
 import { digestText, verifyHashAsync } from './crypto.js';
 import { loadEnv } from '../config/env.js';
 import { log } from '../telemetry/logger.js';
+import { addressKey } from '@hivemagnus/hive-common/rate-limit';
+import { clientAddress } from './client-address.js';
 
 export const OLLAMA_MANAGE_SCOPE = 'ollama:manage';
 
@@ -44,6 +46,60 @@ export const verifiedKeys = (() => {
       trim(entries);
     },
     clear(): void { entries.clear(); },
+  };
+})();
+
+/** The window in which failed key checks are counted. */
+export const KEY_CHECK_FAILURE_WINDOW_MS = 60_000;
+
+/**
+ * Failed key checks, per key prefix and client address. A request whose key matches a stored
+ * prefix costs one scrypt derivation, so anyone who knows a prefix (it is not secret) could
+ * keep the thread pool busy with wrong keys. After `EMBERPATH_KEY_CHECK_FAILURE_LIMIT`
+ * failures in a minute, further keys for that prefix from that client are refused without
+ * the derivation until the minute is over. A key that has passed its check in this process
+ * is always checked, so the holder of the real key is not shut out with the guesser.
+ */
+export const keyCheckFailures = (() => {
+  const windows = new Map<string, { count: number; startedAt: number }>();
+  const passed = new Map<string, true>();
+  const current = (key: string, now: number): { count: number; startedAt: number } | undefined => {
+    const window = windows.get(key);
+    if (window && now - window.startedAt >= KEY_CHECK_FAILURE_WINDOW_MS) {
+      windows.delete(key);
+      return undefined;
+    }
+    return window;
+  };
+  return {
+    /** Milliseconds until an unproven key may be checked again for this prefix and client; 0 when it may be now. */
+    blockedForMs(key: string, digest: string, now = Date.now()): number {
+      const limit = loadEnv().EMBERPATH_KEY_CHECK_FAILURE_LIMIT;
+      if (limit <= 0 || passed.has(digest)) return 0;
+      const window = current(key, now);
+      return window && window.count >= limit ? window.startedAt + KEY_CHECK_FAILURE_WINDOW_MS - now : 0;
+    },
+    /** Count a failed check. Returns true when this failure reached the limit. */
+    failed(key: string, digest: string, now = Date.now()): boolean {
+      passed.delete(digest);
+      const limit = loadEnv().EMBERPATH_KEY_CHECK_FAILURE_LIMIT;
+      if (limit <= 0) return false;
+      const window = current(key, now) ?? { count: 0, startedAt: now };
+      window.count += 1;
+      windows.delete(key);
+      windows.set(key, window);
+      trim(windows);
+      return window.count === limit;
+    },
+    succeeded(digest: string): void {
+      passed.delete(digest);
+      passed.set(digest, true);
+      trim(passed);
+    },
+    clear(): void {
+      windows.clear();
+      passed.clear();
+    },
   };
 })();
 
@@ -102,13 +158,23 @@ export async function requireApiKey(
     : undefined;
   // Off the event loop: the stored hash is scrypt, and deriving it synchronously
   // here would stall every stream being relayed for each incoming request.
-  if (!match) {
+  if (!match && candidates.length > 0) {
+    const address = await clientAddress(context, loadEnv().EMBERPATH_TRUSTED_PROXIES);
+    const throttleKey = `${rawKey.slice(0, 8)}|${addressKey(address ?? 'unknown')}`;
+    const blockedMs = keyCheckFailures.blockedForMs(throttleKey, digest);
+    if (blockedMs > 0) {
+      return context.json({ error: 'Too many failed API key checks; try again later' }, 429, { 'retry-after': String(Math.ceil(blockedMs / 1000)) });
+    }
     for (const candidate of candidates) {
       if (await verifyHashAsync(rawKey, candidate.keyHash)) {
         match = candidate;
         verifiedKeys.remember(digest, { id: candidate.id, keyHash: candidate.keyHash });
+        keyCheckFailures.succeeded(digest);
         break;
       }
+    }
+    if (!match && keyCheckFailures.failed(throttleKey, digest)) {
+      log('warn', 'Client API key checks are throttled after repeated failures', { keyIds: candidates.map((candidate) => candidate.id), clientAddress: address ?? 'unknown' });
     }
   }
   if (!match) {

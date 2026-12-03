@@ -224,6 +224,9 @@ export const envSchema = z.object({
   // A client key that passed its (slow, scrypt) check is matched by digest for this long; the
   // key's row is still read on every request, so disabling or rotating it applies at once.
   EMBERPATH_API_KEY_CACHE_TTL_MS: z.coerce.number().int().min(0).max(3_600_000).default(60_000),
+  // Failed client key checks allowed per minute for one key prefix and client address before
+  // further unproven keys for that prefix are refused without the (slow) check; 0 = no limit.
+  EMBERPATH_KEY_CHECK_FAILURE_LIMIT: z.coerce.number().int().min(0).max(1_000_000).default(10),
   // A client key's lastUsedAt is written at most this often (0: on every request).
   EMBERPATH_KEY_LAST_USED_INTERVAL_MS: z.coerce.number().int().min(0).max(86_400_000).default(60_000),
   // GET /v1/models keeps a provider's live model list this long (0: ask on every call).

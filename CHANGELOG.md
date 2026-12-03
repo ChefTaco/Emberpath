@@ -62,8 +62,20 @@
 - Traces and metrics record the path of the route that served a request (`/v1/completions`),
   not a percent-encoded spelling of it.
 
+- **Repeated wrong client keys are throttled.** `EMBERPATH_KEY_CHECK_FAILURE_LIMIT` (new,
+  default `10`): after ten failed key checks in a minute for one key prefix from one client
+  address, further keys with that prefix from that address get `429` with `retry-after`
+  instead of `401` until the minute is over. Existing keys need no change, and a key that has
+  passed its check since Emberpath started is never held back. A client that retries a wrong
+  or revoked key in a loop now sees `429` after the tenth attempt. Behind a reverse proxy,
+  list the proxy in `EMBERPATH_TRUSTED_PROXIES` so clients are told apart; `0` turns the
+  limit off.
+
 ### Security
 
+- A request with a wrong client key that shares the first 8 characters of a stored key ran
+  the slow scrypt check every time, so anyone who knew a key prefix could keep the gateway's
+  thread pool busy. Failed checks are now limited per key prefix and client address.
 - A route rule that matches on `models` did not apply to a request whose JSON body was sent
   with a non-JSON content type, and a rule that matches on `paths` did not apply to a
   percent-encoded spelling of the path (`/v1/completion%73`); both reached the provider.
