@@ -81,8 +81,15 @@
   value, up to four characters at each end, nothing of a value shorter than 16 characters,
   and always eight asterisks, whatever the length. A UI that shows the mask needs no change.
 
+- `GET /api-docs/index`, `/api-docs/openapi.json` and `/api-docs/providers/<id>` (the older
+  spelling of `/api/docs/...`) now need the `router:admin:read` permission, as `/api/docs`
+  does. OS-mode operators and full-access roles are unaffected; an Oathweave-relayed session
+  without that permission gets `403`.
+
 ### Security
 
+- The `/api-docs/*` paths answered any signed-in admin session, without the permission that
+  `/api/docs/*` asks for. Both now go through the same permission check.
 - The masked form of a stored provider secret showed its first and last four characters
   whatever its length, which was most of a short secret, and its exact length. It now shows
   at most a quarter of the secret and a fixed-width mask.
