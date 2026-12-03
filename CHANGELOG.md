@@ -182,6 +182,15 @@
   use it as a trait, which was refused before.
 - `GET /api/tags` and `GET /api/ps` list only the models a key with `allowedModels` may use.
   They showed such a key every model on the Ollama backend.
+- The Oathweave key set (`OATHWEAVE_JWKS_URL`) is read with a size limit. Emberpath builds on
+  `@hivemagnus/hive-common` 0.12.1 (was 0.11.1), whose verifier reads at most 256 KiB of the
+  answer and checks that it is a key set before using it. Before, the checks of an Oathweave
+  bearer token on the admin API and of a step-up proof read an answer of any size, so the
+  identity endpoint, or whatever answered in its place, could exhaust memory. A larger or
+  malformed answer now counts as keys unavailable: the bearer token is refused (`401`) and
+  `POST /api/auth/step-up` answers `503 REAUTH_UNAVAILABLE`, as when the endpoint is down. The
+  security exporter check already had the limit. A token whose `act` (delegation) claim is
+  malformed is refused as well; Oathweave never issues one. Nothing to configure.
 
 ## [2.13.2] - 2026-12-02
 
