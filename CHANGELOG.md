@@ -4,6 +4,32 @@
 
 ### Upgrade notes
 
+- **Identity administration through the console needs the matching Oathweave.** The IAM proxy
+  (`/api/iam/*`) and actor onboarding, rotation and disable (`/api/hive/actors`) no longer ask
+  Oathweave to believe an `x-hive-operator` header (see Security). Upgrade Oathweave to a
+  release after 2.9.3 first, then Emberpath, or both together as the suite does. No Emberpath
+  setting is new or renamed, and Oathweave needs no setting either: its token-exchange policy
+  for the `hive-router` client is built in.
+  - *`HIVE_ROUTER_AUTH_MODE=iam-oidc`* (with the deprecated `EMBERPATH_PASSWORD_RELAY=true`):
+    each call is made with a token Oathweave issued for the signed-in person. Operators need
+    the Oathweave permission for what they do through the proxy (a `SUPER_ADMIN` has them
+    all), and sign in again after Emberpath restarts before they administer identity (`403
+    STEP_UP_REQUIRED` with `reason: "IAM_SESSION_REQUIRED"`; `POST /api/auth/reauthenticate`
+    or a new sign-in cures it). In front of an
+    Oathweave up to 2.9.3 these calls are refused (`403 IAM_OPERATOR_TOKEN_REFUSED`) until
+    Oathweave is upgraded.
+  - *`HIVE_ROUTER_AUTH_MODE=os`*: nothing changes in Emberpath. The matching Oathweave gives
+    these calls the `hive-router` client's own permissions and no longer treats them as
+    `SUPER_ADMIN`; what that excludes is listed in
+    [docs/OATHWEAVE.md](docs/OATHWEAVE.md#identity-administration-through-the-console).
+  - HiveXUI with Oathweave browser sign-in (the suite default) does not use these paths and
+    is not affected.
+- **An Oathweave session stays open per `iam-oidc` admin session.** The password sign-in used
+  to end both Oathweave sessions it opened. It now keeps the one opened with the `hive-router`
+  client for as long as the admin session lasts (24 hours at most), in memory, and ends it on
+  sign-out and re-authentication. It shows in the person's session list in Oathweave; ending
+  it there ends the operator's identity administration through Emberpath at once.
+
 - **Keys with `allowedModels` that use routing traits.** A request with a routing trait
   (`x-hive-routing-trait`, `x-routing-trait` or `/v1/traits/<trait>/...`) is now checked
   against the trait: the trait's alias name, or the model it resolves to, must be on the
@@ -105,6 +131,18 @@
 
 ### Security
 
+- **Identity administration through the console is authorized as the person, by Oathweave.**
+  For an operator signed in through Oathweave, the IAM proxy and the actor lifecycle called
+  Oathweave with Emberpath's own client token and an `x-hive-operator` header that said who the
+  operator was; Oathweave had to believe the header, so whoever held the `hive-router` client
+  secret could name any operator. Emberpath now exchanges the person's own Oathweave token
+  (RFC 8693, `audience=oathweave`) and calls with the result: the subject is the person, the
+  actor is `hive-router`, and Oathweave checks the grants the person holds now. The person's
+  token is kept on the server for the admin session, in memory only, never in the cookie or
+  the database. When no token can be had (no session held, Oathweave refuses the exchange,
+  Oathweave unreachable) the call is not made; Emberpath never falls back to its client token
+  for such an operator. A copy of `x-hive-operator` sent by a browser is dropped as before, and
+  for an OS-mode operator the header only names the operator for Oathweave's audit trail.
 - The HiveMem admin credential could be sent over plain HTTP to another host, and a short
   `SEED_CLIENT_API_KEY` became a guessable client key. See the two upgrade notes above.
 - Headers that a proxy or identity layer in front of Emberpath adds to a request (a signed-in

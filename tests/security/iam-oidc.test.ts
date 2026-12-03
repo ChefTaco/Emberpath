@@ -2,12 +2,14 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Env } from '../../src/config/env.js';
-import { authenticateIamOidcUser } from '../../src/security/iam-oidc.js';
+import { authenticateIamOidcUser, endIamOperatorSession } from '../../src/security/iam-oidc.js';
 
 let server: ReturnType<typeof createServer> | null = null;
 let baseUrl = '';
 /** What the fake Oathweave saw: forwarded client addresses and revoked sessions. */
-const seen: { forwardedFor: Array<string | undefined>; logouts: string[]; mfaCodes: string[] } = { forwardedFor: [], logouts: [], mfaCodes: [] };
+const seen: { forwardedFor: Array<string | undefined>; logouts: string[]; mfaCodes: string[]; grants: string[]; revoked: string[] } = { forwardedFor: [], logouts: [], mfaCodes: [], grants: [], revoked: [] };
+/** Whether the fake Oathweave returns a refresh token with the code flow, and honours a refresh. */
+const fake = { refreshToken: false, refreshWorks: true };
 
 function readBody(request: IncomingMessage): Promise<string> {
   return new Promise((resolve) => {
@@ -163,11 +165,25 @@ describe('security/iam-oidc', () => {
 
       if (request.method === 'POST' && url.pathname === '/api/v1/oauth/token') {
         const form = new URLSearchParams(await readBody(request));
-        expect(form.get('grant_type')).toBe('authorization_code');
+        seen.grants.push(form.get('grant_type') ?? '');
         expect(form.get('client_id')).toBe('hive-router');
         expect(form.get('client_secret')).toBe('router-client-secret-1234567890');
+        if (form.get('grant_type') === 'refresh_token') {
+          if (!fake.refreshWorks) return json(response, 400, { error: 'invalid_grant' });
+          expect(form.get('refresh_token')).toBe('iam-oidc-refresh-token');
+          return json(response, 200, { access_token: 'iam-refreshed-access-token', refresh_token: 'iam-rotated-refresh-token', token_type: 'Bearer', expires_in: 900 });
+        }
+        expect(form.get('grant_type')).toBe('authorization_code');
         expect(form.get('code_verifier')).toBeTruthy();
-        json(response, 200, { access_token: 'iam-oidc-access-token', token_type: 'Bearer', expires_in: 900 });
+        json(response, 200, { access_token: 'iam-oidc-access-token', token_type: 'Bearer', expires_in: 900, ...(fake.refreshToken ? { refresh_token: 'iam-oidc-refresh-token' } : {}) });
+        return;
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/v1/oauth/revoke') {
+        const form = new URLSearchParams(await readBody(request));
+        expect(form.get('client_secret')).toBe('router-client-secret-1234567890');
+        seen.revoked.push(`${form.get('token_type_hint')}:${form.get('token')}`);
+        response.writeHead(200).end();
         return;
       }
 
@@ -189,6 +205,10 @@ describe('security/iam-oidc', () => {
     seen.forwardedFor.length = 0;
     seen.logouts.length = 0;
     seen.mfaCodes.length = 0;
+    seen.grants.length = 0;
+    seen.revoked.length = 0;
+    fake.refreshToken = false;
+    fake.refreshWorks = true;
     await new Promise<void>((resolve, reject) => {
       server?.close((error) => (error ? reject(error) : resolve()));
     });
@@ -210,6 +230,39 @@ describe('security/iam-oidc', () => {
   it('ends both Oathweave sessions the sign-in opened', async () => {
     await authenticateIamOidcUser('admin', 'correct-password', testEnv());
     expect(seen.logouts.sort()).toEqual(['Bearer iam-login-access-token', 'Bearer iam-oidc-access-token']);
+  });
+
+  it('keeps the session it opened with its own client when asked to, and hands it to the caller', async () => {
+    fake.refreshToken = true;
+    const user = await authenticateIamOidcUser('admin', 'correct-password', testEnv(), { keepSession: true });
+    expect(user).toMatchObject({ subject: 'user-1', operatorSession: { refreshToken: 'iam-oidc-refresh-token', accessToken: 'iam-oidc-access-token' } });
+    // Only the password sign-in's own session is ended.
+    expect(seen.logouts).toEqual(['Bearer iam-login-access-token']);
+  });
+
+  it('ends both sessions unless asked to keep one, and when Oathweave gave no refresh token', async () => {
+    fake.refreshToken = true;
+    expect(await authenticateIamOidcUser('admin', 'correct-password', testEnv())).not.toHaveProperty('operatorSession');
+    fake.refreshToken = false;
+    expect(await authenticateIamOidcUser('admin', 'correct-password', testEnv(), { keepSession: true })).not.toHaveProperty('operatorSession');
+    expect(seen.logouts.filter((token) => token === 'Bearer iam-oidc-access-token')).toHaveLength(2);
+  });
+
+  it('ends a kept session with its access token while that is fresh', async () => {
+    await endIamOperatorSession({ refreshToken: 'iam-oidc-refresh-token', accessToken: 'iam-oidc-access-token' }, testEnv());
+    expect(seen.logouts).toEqual(['Bearer iam-oidc-access-token']);
+    expect(seen.grants).toEqual([]);
+  });
+
+  it('ends a kept session later through its refresh token, and revokes that token when it cannot', async () => {
+    await endIamOperatorSession({ refreshToken: 'iam-oidc-refresh-token' }, testEnv());
+    expect(seen.grants).toEqual(['refresh_token']);
+    expect(seen.logouts).toEqual(['Bearer iam-refreshed-access-token']);
+    expect(seen.revoked).toEqual([]);
+
+    fake.refreshWorks = false;
+    await endIamOperatorSession({ refreshToken: 'iam-oidc-refresh-token' }, testEnv());
+    expect(seen.revoked).toEqual(['refresh_token:iam-oidc-refresh-token']);
   });
 
   it('forwards the client address so Oathweave can limit each client separately', async () => {

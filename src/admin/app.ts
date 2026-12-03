@@ -35,6 +35,7 @@ import { linkedLocalId, parseAccountLinks } from '../security/admin-identity.js'
 import { STEP_UP_CHALLENGE_TTL_MS, recentAuthenticationWindowMs, issueStepUpChallenge, rememberStepUp, rememberedStepUp, stepUpSettingsFromEnvironment, stepUpVerifier, takeStepUpChallenge } from '../security/step-up.js';
 import { decodeJwt } from 'jose';
 import { createOathweaveServiceToken, oathweaveTokenUrl, type OathweaveServiceToken, type OathweaveTokenEvent } from '../security/oathweave-service-token.js';
+import { operatorIamToken, rejectOperatorIamToken, type OperatorTokenResult } from '../security/iam-operator-token.js';
 import { createHiveMemCredential, type HiveMemCredential } from '../security/hivemem-credential.js';
 import { hiveMemTlsOptions, iamTlsOptions } from '../security/iam-tls.js';
 import { decryptText, digestText, encryptText, generateOpenAiStyleApiKey, hashValue, maskSecret, safeEqualText } from '../security/crypto.js';
@@ -414,44 +415,96 @@ function extractArray(payload: unknown, keys: string[]): Record<string, unknown>
 }
 
 /**
- * The verified operator behind an admin request, as the `x-hive-operator` value Oathweave
- * requires on writes made with the Router's own client token. Undefined without a session.
+ * Who a call to Oathweave is made as.
+ *
+ * - `operator`: the console operator is an Oathweave user (`iam-oidc` sign-in). The call carries a
+ *   token Oathweave issued for that person by token exchange, so Oathweave authorizes it as that
+ *   person; without such a token the call is not made (security/iam-operator-token.ts).
+ * - `client`: Emberpath's own client token. Oathweave gives it the client's own permissions and
+ *   nothing more. For an OS-mode operator it comes with `x-hive-operator`, which names the
+ *   operator for Oathweave's audit trail and grants nothing; Emberpath's own reads send none.
  */
-async function iamOperatorHeader(context: Context<{ Variables: AppVariables }>): Promise<string | undefined> {
+type IamCaller =
+  | { kind: 'operator'; sessionId: string | undefined }
+  | { kind: 'client'; operator?: string };
+
+/** Emberpath's own reads (inventory and incident views it serves under its own permissions). */
+const EMBERPATH_ITSELF: IamCaller = { kind: 'client' };
+
+/** The caller for a request an operator makes through the console. */
+async function iamCallerFor(context: Context<{ Variables: AppVariables }>): Promise<IamCaller> {
   const operator = await verifyAdminSession(context);
-  if (!operator) return undefined;
-  return JSON.stringify({
-    id: operator.user.id,
-    sessionId: operator.sessionId,
-    authenticatedAt: operator.authenticatedAt,
-    authMode: operator.authMode,
-    ...(operator.iamSubject ? { iamSubject: operator.iamSubject } : {}),
-  });
+  if (!operator) return EMBERPATH_ITSELF;
+  // A bearer principal has no console session here, so no subject is held for it: it gets no token.
+  if (operator.authMode === 'iam-oidc') return { kind: 'operator', sessionId: operator.resourceAuthorization ? undefined : operator.sessionId };
+  return {
+    kind: 'client',
+    operator: JSON.stringify({
+      id: operator.user.id,
+      sessionId: operator.sessionId,
+      authenticatedAt: operator.authenticatedAt,
+      authMode: operator.authMode,
+    }),
+  };
 }
 
-/** Calls Oathweave with the Router's client token. A refused token is renewed and the call retried once. */
-async function requestIamServiceJson(path: string, requestId: string, body?: unknown, method?: string, operator?: string): Promise<ServiceJsonResult | null> {
+type IamCredential =
+  | { ok: true; token: string; headers: Record<string, string>; refused: () => void }
+  | { ok: false; status: 403 | 502; body: Record<string, unknown> };
+
+/** The refusal a console gets when no token can be had for its operator. Nothing is sent to Oathweave. */
+function operatorTokenRefusal(result: Exclude<OperatorTokenResult, { ok: true }>): Extract<IamCredential, { ok: false }> {
+  if (result.reason === 'unavailable') return { ok: false, status: 502, body: { error: 'IAM operator token unavailable', message: result.message } };
+  // The console answers STEP_UP_REQUIRED by asking the operator to sign in again, which is the cure.
+  if (result.reason === 'sign-in-required' || result.oauthError === 'invalid_request') {
+    return { ok: false, status: 403, body: { error: 'STEP_UP_REQUIRED', reason: 'IAM_SESSION_REQUIRED', message: result.message } };
+  }
+  return { ok: false, status: 403, body: { error: 'IAM_OPERATOR_TOKEN_REFUSED', reason: result.oauthError ?? 'refused', message: result.message } };
+}
+
+/** The bearer token and headers for one call. An operator's call fails closed: it never uses the client token. */
+async function iamCredential(caller: IamCaller): Promise<IamCredential> {
+  if (caller.kind === 'operator') {
+    const result = await operatorIamToken(caller.sessionId, loadEnv());
+    if (!result.ok) return operatorTokenRefusal(result);
+    return { ok: true, token: result.token, headers: {}, refused: () => rejectOperatorIamToken(caller.sessionId, result.token) };
+  }
+  const token = await getIamProxyAccessToken();
+  if (!token) return { ok: false, status: 502, body: { error: 'IAM proxy token unavailable' } };
+  return {
+    ok: true,
+    token,
+    // Oathweave refuses writes made with the client token unless they name the operator.
+    headers: caller.operator ? { 'x-hive-operator': caller.operator } : {},
+    refused: () => iamProxyToken()?.reject(token),
+  };
+}
+
+/**
+ * Calls Oathweave as `caller`. A refused token is renewed and the call retried once. When no
+ * token can be had for an operator, the answer is that refusal (403 or 502) and no call is made.
+ */
+async function requestIamServiceJson(path: string, requestId: string, body?: unknown, method?: string, caller: IamCaller = EMBERPATH_ITSELF): Promise<ServiceJsonResult | null> {
   const env = loadEnv();
   const targetUrl = new URL(`api/v1/${path.replace(/^\/+/, '')}`, trimSlash(env.HIVE_IAM_INTERNAL_URL) + '/');
   for (let attempt = 0; ; attempt += 1) {
-    const accessToken = await getIamProxyAccessToken();
-    if (!accessToken) return null;
+    const credential = await iamCredential(caller);
+    if (!credential.ok) return caller.kind === 'operator' ? { status: credential.status, body: credential.body } : null;
     const response = await requestServiceJson(targetUrl, {
       method: method ?? (typeof body === 'undefined' ? 'GET' : 'POST'),
       body,
       headers: {
-        authorization: `Bearer ${accessToken}`,
+        authorization: `Bearer ${credential.token}`,
         'x-request-id': requestId,
         'x-hive-request-id': requestId,
-        // Oathweave refuses writes made with the Router's token unless they name the operator.
-        ...(operator ? { 'x-hive-operator': operator } : {}),
+        ...credential.headers,
       },
       allowInsecureTls: env.HIVE_ROUTER_IAM_ALLOW_INSECURE_TLS,
       tls: iamTlsOptions(targetUrl, env),
     });
     // Oathweave refuses an unauthenticated request before acting, so one retry is safe.
     if (response.status === 401) {
-      iamProxyToken()?.reject(accessToken);
+      credential.refused();
       if (attempt === 0) continue;
     }
     return response;
@@ -625,15 +678,12 @@ async function proxyIamRequest(context: Context<{ Variables: AppVariables }>): P
   delete headers.Authorization;
   delete headers.cookie;
   delete headers.Cookie;
-  const accessToken = await getIamProxyAccessToken();
-  if (!accessToken) {
-    return context.json({ error: "IAM proxy token unavailable" }, 502);
-  }
-  headers.authorization = `Bearer ${accessToken}`;
-  // IAM trusts this header only from the Router's own client token; never pass a caller's copy through.
+  // Oathweave reads this header only as Emberpath's own claim; never pass a caller's copy through.
   delete headers['x-hive-operator'];
-  const operator = await iamOperatorHeader(context);
-  if (operator) headers['x-hive-operator'] = operator;
+  const credential = await iamCredential(await iamCallerFor(context));
+  if (!credential.ok) return context.json(credential.body, credential.status);
+  headers.authorization = `Bearer ${credential.token}`;
+  Object.assign(headers, credential.headers);
   if (bodyBuffer) headers["content-length"] = String(bodyBuffer.length);
 
   return new Promise((resolve) => {
@@ -642,6 +692,8 @@ async function proxyIamRequest(context: Context<{ Variables: AppVariables }>): P
         const responseHeaders = buildProxyResponseHeaders(response.headers);
         responseHeaders.delete("set-cookie");
         const body = await readProxyBody(response, env.MAX_ADMIN_BODY_BYTES);
+        // A refused token is not reused: the next request obtains a new one, or is told why not.
+        if (response.statusCode === 401) credential.refused();
         resolve(new Response(new Uint8Array(body), {
           status: response.statusCode ?? 502,
           headers: responseHeaders,
@@ -1587,7 +1639,7 @@ async function createEnrolledActor(context: AdminContext, body: z.infer<typeof a
       return transaction.actorEnrollment.update({ where: { actorId: body.agentId }, data: { ...patch, encryptedSecrets: encryptText(JSON.stringify(secrets)), receiptExpiresAt: new Date(Date.now() + 900_000), leaseUntil: null } });
     });
   };
-  const operator = await iamOperatorHeader(context);
+  const operator = await iamCallerFor(context);
   try {
     if (!enrollment.iamId) {
       const response = await requestIamServiceJson('service-accounts', requestId, { name: `hive-actor-${body.agentId}`, description: body.description, clientId: body.iamClientId, roleIds: body.roleIds, allowedIps: body.allowedIps, ...(enrollment.credentialExpiresAt ? { expiresAt: enrollment.credentialExpiresAt.toISOString() } : {}), operationId: digestText('actor:' + body.agentId + ':' + requestHash) }, 'POST', operator);
@@ -1663,7 +1715,7 @@ async function runActorLifecycle(context: AdminContext, action: 'rotate' | 'disa
   const user = context.get('adminUser')!;
   const requestId = context.get('requestId');
   const actorId = getParamId(context);
-  const operator = await iamOperatorHeader(context);
+  const operator = await iamCallerFor(context);
   const body = actorLifecycleSchema.parse(await context.req.json().catch(() => ({})));
   const identifiers = await resolveActorLifecycleTargets(requestId, actorId);
   const enrollment = await prisma.actorEnrollment.findFirst({ where: { OR: [
