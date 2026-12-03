@@ -20,7 +20,7 @@ const { bootstrapStorage } = await import('../../src/storage/bootstrap.js');
 const { buildProviderCreateData } = await import('../../src/providers/runtime.js');
 const { hashValue } = await import('../../src/security/crypto.js');
 const { createApiApp } = await import('../../src/api/app.js');
-const { ProviderKind } = await import('../../src/generated/prisma/client.js');
+const { ProviderKind, RouteRuleKind } = await import('../../src/generated/prisma/client.js');
 const { getSemaphore, resetProviderCircuit } = await import('../../src/api/provider-guards.js');
 const { loadEnv } = await import('../../src/config/env.js');
 
@@ -119,6 +119,102 @@ describe('provider wait queue', () => {
       slots.release();
       env.EMBERPATH_PROVIDER_QUEUE_MAX = saved;
     }
+  });
+});
+
+describe('route rules see the request the provider will see', () => {
+  const sentTo = new Map<string, RequestInit>();
+  const record = (url: string, answer: () => Response) => upstreams.set(url, (init) => { sentTo.set(url, init); return answer(); });
+  const send = (path: string, body: string, contentType?: string) => app.request(path, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${clientKey}`, ...(contentType ? { 'content-type': contentType } : {}) },
+    body,
+  });
+  const blocked = JSON.stringify({ model: 'blocked-model', messages: [{ role: 'user', content: 'hello' }] });
+  const allowed = JSON.stringify({ model: 'synthetic-model', messages: [{ role: 'user', content: 'hello' }] });
+
+  beforeAll(async () => {
+    await prisma.routeRule.createMany({ data: [
+      { name: 'deny-blocked-model', kind: RouteRuleKind.SAFETY, priority: 1, matchJson: JSON.stringify({ models: ['blocked-model'] }), actionJson: JSON.stringify({ deny: true, denyReason: 'blocked-model is not served here' }) },
+      { name: 'deny-text-completions', kind: RouteRuleKind.SAFETY, priority: 2, matchJson: JSON.stringify({ paths: ['/v1/completions'] }), actionJson: JSON.stringify({ deny: true, denyReason: 'Text completions are not served here' }) },
+    ] });
+  });
+  afterAll(async () => {
+    await prisma.routeRule.deleteMany({ where: { name: { in: ['deny-blocked-model', 'deny-text-completions'] } } });
+  });
+  afterEach(() => sentTo.clear());
+
+  it('apply a model rule to a JSON body sent without a JSON content type', async () => {
+    record(PRIMARY, () => completion('ok'));
+    for (const contentType of [undefined, 'text/plain', 'application/x-www-form-urlencoded']) {
+      const response = await send('/v1/chat/completions', blocked, contentType);
+      expect(response.status, String(contentType)).toBe(403);
+      expect(await response.json()).toEqual({ error: 'blocked-model is not served here' });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('serve a JSON body posted the way a bare curl -d sends it, and forward it as JSON', async () => {
+    record(PRIMARY, () => completion('ok'));
+    const response = await send('/v1/chat/completions', allowed, 'application/x-www-form-urlencoded');
+    expect(response.status).toBe(200);
+    const init = sentTo.get(PRIMARY)!;
+    expect(new Headers(init.headers).get('content-type')).toBe('application/json');
+    expect(JSON.parse(String(init.body))).toMatchObject({ model: 'synthetic-model' });
+  });
+
+  it('refuse a body that is declared as something other than JSON', async () => {
+    for (const contentType of ['application/octet-stream', 'multipart/form-data; boundary=x', 'application/xml']) {
+      const response = await send('/v1/chat/completions', blocked, contentType);
+      expect(response.status, contentType).toBe(415);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('refuse a body the gateway cannot read as one JSON object', async () => {
+    // A lenient provider would read the first value and ignore the rest.
+    for (const body of [`${blocked} trailing`, `${blocked}${blocked}`, '[1]', '"text"', 'model=blocked-model']) {
+      const response = await send('/v1/chat/completions', body, 'application/json');
+      expect(response.status, body).toBe(400);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('refuse a model field in another letter case', async () => {
+    const response = await send('/v1/chat/completions', JSON.stringify({ model: 'synthetic-model', Model: 'blocked-model', messages: [] }), 'application/json');
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: 'Unknown field "Model"; the model is named in "model"' });
+    expect((await send('/api/chat', JSON.stringify({ MODEL: 'blocked-model', messages: [] }), 'application/json')).status).toBe(400);
+    expect(calls).toEqual([]);
+  });
+
+  it('apply a path rule to an encoded spelling of the path', async () => {
+    upstreams.set('https://primary.example/v1/completions', () => completion('ok'));
+    upstreams.set('https://primary.example/v1/completion%73', () => completion('ok'));
+    for (const path of ['/v1/completions', '/v1/completion%73', '/v1/%63ompletions']) {
+      const response = await send(path, JSON.stringify({ model: 'synthetic-model', prompt: 'hello' }), 'application/json');
+      expect(response.status, path).toBe(403);
+      expect(await response.json()).toEqual({ error: 'Text completions are not served here' });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('send the routed path upstream and filter an Ollama listing asked for by an encoded path', async () => {
+    const restrictedKey = 'ep-listed-000000000000000000000001';
+    await prisma.clientApiKey.create({ data: { name: 'listed', keyPrefix: restrictedKey.slice(0, 8), keyHash: hashValue(restrictedKey), metadataJson: JSON.stringify({ allowedModels: ['synthetic-*'] }) } });
+    upstreams.set(OLLAMA_TAGS, () => Response.json({ models: [{ name: 'synthetic-small:latest' }, { name: 'other-model:latest' }] }));
+    const response = await app.request('/api/tag%73', { headers: { authorization: `Bearer ${restrictedKey}` } });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ models: [{ name: 'synthetic-small:latest' }] });
+    expect(calls).toEqual([OLLAMA_TAGS]);
+  });
+
+  it('apply a model rule to an Ollama request that names the model as "name"', async () => {
+    upstreams.set('http://ollama.example:11434/api/show', () => Response.json({ details: {} }));
+    const denied = await send('/api/show', JSON.stringify({ name: 'blocked-model' }), 'application/json');
+    expect(denied.status).toBe(403);
+    expect((await send('/api/show', JSON.stringify({ name: 'llama' }), 'application/json')).status).toBe(200);
+    expect(calls).toEqual(['http://ollama.example:11434/api/show']);
   });
 });
 

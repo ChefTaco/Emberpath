@@ -319,6 +319,14 @@ Next steps:
      -d '{"messages":[{"role":"user","content":"Hello"}]}'
    ```
 
+Every route except the audio uploads takes one JSON object as its body. Emberpath reads it
+before routing, so route rules, key allowlists and budgets see the same model and options the
+provider will. A JSON body sent without a content type, or with the `text/plain` or
+`application/x-www-form-urlencoded` that a bare `curl -d` sends, is accepted and forwarded as
+`application/json`. Any other content type gets `415`; a body that is not one JSON object,
+or that spells the `model` field in another letter case, gets `400`. Route rules match the
+path of the route that served the request, whatever percent-encoding the client used.
+
 ## Configuration
 
 Configuration comes from environment variables. With `--env-file <path>` the

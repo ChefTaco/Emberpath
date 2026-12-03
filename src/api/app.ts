@@ -10,6 +10,7 @@ import { TraceOutcome } from '../generated/prisma/client.js';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { HTTPException } from 'hono/http-exception';
+import { routePath } from 'hono/route';
 import { decodeInferenceBody } from './request-body.js';
 import { outputAllowance } from './output-allowance.js';
 import { CACHE_HEADER, lookupCachedResponse, planResponseCache, storeCachedResponse, type CachedResponse } from './response-cache.js';
@@ -201,6 +202,49 @@ function collectModalities(payload: unknown, contentType: string | undefined, pa
   return Array.from(modalities);
 }
 
+/** Routes whose body is a file upload (multipart form), not JSON. */
+const UPLOAD_ENDPOINT_KINDS = new Set<EndpointKind>(['v1.audio.transcriptions', 'v1.audio.translations']);
+
+/** Ollama routes that also take the model as `name`, the older spelling of `model`. */
+const OLLAMA_NAME_PATHS = new Set(['/api/show', '/api/pull']);
+
+/**
+ * How a JSON route's body is declared: `json`, `unlabelled` (no content type, or the one a
+ * bare `curl -d` or a simple browser request sends for the JSON it posts), or `other`.
+ */
+function declaredBodyKind(contentType: string | undefined): 'json' | 'unlabelled' | 'other' {
+  const mediaType = contentType?.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (mediaType === 'application/json' || mediaType.endsWith('+json')) return 'json';
+  if (mediaType === '' || mediaType === 'application/x-www-form-urlencoded' || mediaType === 'text/plain') return 'unlabelled';
+  return 'other';
+}
+
+/**
+ * Parse the body of a JSON route the way the gateway will forward it. Routing (rules, key
+ * allowlists, budgets) reads the model and options from this object, so a body the gateway
+ * cannot read as one JSON object is refused here instead of being passed to a provider that
+ * might read it differently.
+ */
+function parseJsonRouteBody(text: string, contentType: string | undefined): Record<string, unknown> {
+  if (declaredBodyKind(contentType) === 'other') {
+    throw new HTTPException(415, { message: 'This route takes a JSON body; send it with Content-Type: application/json' });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new HTTPException(400, { message: 'The request body is not valid JSON' });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new HTTPException(400, { message: 'The request body must be a JSON object' });
+  }
+  // Some providers match field names without regard to case, so `Model` beside (or instead
+  // of) `model` would name a model that routing never saw.
+  const misspelt = Object.keys(parsed).find((key) => key !== 'model' && key.toLowerCase() === 'model');
+  if (misspelt !== undefined) throw new HTTPException(400, { message: `Unknown field "${misspelt}"; the model is named in "model"` });
+  return parsed as Record<string, unknown>;
+}
+
 async function buildRouteRequest(
   context: Context<{ Variables: AppVariables }>,
   endpointKind: EndpointKind,
@@ -208,10 +252,13 @@ async function buildRouteRequest(
 ): Promise<RouteRequest> {
   const rawRequest = context.req.raw.clone();
   const method = context.req.method;
-  const requestPath = new URL(context.req.url).pathname;
-  const path = options.upstreamPath ?? requestPath;
+  // The path of the route that matched, not the request's spelling of it: an encoded
+  // character (`/api/tag%73`) reaches the same handler, and route rules, output limits and
+  // the upstream call must all see the same path.
+  const path = options.upstreamPath ?? routePath(context);
   const queryString = new URL(context.req.url).search;
-  const contentType = context.req.header('content-type') ?? undefined;
+  let contentType = context.req.header('content-type') ?? undefined;
+  const headers = Object.fromEntries(context.req.raw.headers.entries());
 
   let bodyBuffer: Uint8Array | undefined;
   let requestBodyText: string | undefined;
@@ -224,7 +271,17 @@ async function buildRouteRequest(
     }
   }
 
-  if (bodyBuffer && contentType && (
+  // The Decisions API validates its own body and answers in its own error format.
+  const jsonRoute = !UPLOAD_ENDPOINT_KINDS.has(endpointKind) && endpointKind !== 'v1.decisions';
+  if (bodyBuffer && jsonRoute) {
+    requestBodyText = new TextDecoder().decode(bodyBuffer);
+    requestBodyJson = parseJsonRouteBody(requestBodyText, contentType);
+    if (declaredBodyKind(contentType) !== 'json') {
+      // Forwarded as what it is, so the provider reads it as the gateway did.
+      contentType = 'application/json';
+      headers['content-type'] = contentType;
+    }
+  } else if (bodyBuffer && contentType && (
     contentType.includes('application/json')
       || contentType.startsWith('text/')
       || contentType.includes('application/x-www-form-urlencoded')
@@ -233,7 +290,7 @@ async function buildRouteRequest(
     requestBodyText = new TextDecoder().decode(bodyBuffer);
   }
 
-  if (requestBodyText && contentType?.includes('application/json')) {
+  if (!jsonRoute && requestBodyText && contentType?.includes('application/json')) {
     try {
       requestBodyJson = JSON.parse(requestBodyText) as unknown;
     } catch {
@@ -242,13 +299,14 @@ async function buildRouteRequest(
   }
 
   const body = (requestBodyJson ?? {}) as Record<string, unknown>;
-  const model = typeof body.model === 'string' ? body.model : undefined;
+  const model = typeof body.model === 'string'
+    ? body.model
+    : endpointKind === 'ollama.native' && OLLAMA_NAME_PATHS.has(path) && typeof body.name === 'string' ? body.name : undefined;
   const headerTrait = context.req.header('x-hive-routing-trait') ?? context.req.header('x-routing-trait');
   const routingTrait = (options.routingTrait ?? headerTrait)?.trim() || undefined;
   const stream = body.stream === true;
   const toolsRequested = Array.isArray(body.tools) && body.tools.length > 0;
   const jsonSchemaRequested = Boolean(body.response_format || body.format || (body.text && typeof body.text === 'object' && 'format' in body.text));
-  const headers = Object.fromEntries(context.req.raw.headers.entries());
 
   return {
     requestId: context.get('requestId'),

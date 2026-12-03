@@ -48,8 +48,27 @@
   - `EMBERPATH_STREAM_MAX_LIFETIME_MS` (new, default `0`, off): an optional hard limit on how
     long a relayed stream may run.
 
+- **Request bodies are read before routing.** On every route except the audio uploads and
+  `/v1/decisions` (which already did this), a body that is declared as something other than
+  JSON now gets `415`, and a body that is not one JSON object gets `400` from Emberpath
+  instead of being passed to the provider. A JSON body without a content type, or with
+  `text/plain` or `application/x-www-form-urlencoded` (what `curl -d` sends when no header is
+  given), is still served, and is forwarded as `application/json`. A top-level field that
+  spells `model` in another letter case (`Model`) gets `400`. Clients that send
+  `Content-Type: application/json`, as the OpenAI SDKs and Ollama clients do, are unaffected.
+- Native Ollama `/api/show` and `/api/pull` requests that name the model as `name` are now
+  routed by that model, so a key with `allowedModels` can use them (they were refused) and
+  model rules apply to them.
+- Traces and metrics record the path of the route that served a request (`/v1/completions`),
+  not a percent-encoded spelling of it.
+
 ### Security
 
+- A route rule that matches on `models` did not apply to a request whose JSON body was sent
+  with a non-JSON content type, and a rule that matches on `paths` did not apply to a
+  percent-encoded spelling of the path (`/v1/completion%73`); both reached the provider.
+  Rules now see the parsed body and the routed path, and the routed path is the one sent
+  upstream.
 - One client key could hold every `concurrency` slot of a provider by opening streams and not
   reading them, and requests waiting for a slot queued without limit. A stream whose client
   stops reading is now cut after `EMBERPATH_CLIENT_STALL_TIMEOUT_MS` and its slot freed, a
