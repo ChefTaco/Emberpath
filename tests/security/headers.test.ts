@@ -32,7 +32,7 @@ describe('security/headers', () => {
   });
 
   it('forwards only known client headers to providers by default', () => {
-    for (const name of ['Accept', 'Content-Type', 'User-Agent', 'Idempotency-Key', 'traceparent', 'OpenAI-Beta', 'OpenAI-Organization', 'anthropic-version', 'anthropic-beta', 'HTTP-Referer', 'X-Title', 'x-stainless-lang', 'x-request-id']) {
+    for (const name of ['Accept', 'Content-Type', 'User-Agent', 'Idempotency-Key', 'traceparent', 'OpenAI-Beta', 'OpenAI-Organization', 'anthropic-version', 'anthropic-beta', 'HTTP-Referer', 'X-Title', 'x-stainless-lang', 'x-request-id', 'session_id', 'conversation_id', 'originator']) {
       expect(shouldForwardClientHeader(name), name).toBe(true);
     }
     // Headers a proxy or identity layer in front of the gateway adds, and anything unknown.

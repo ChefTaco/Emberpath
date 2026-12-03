@@ -50,7 +50,9 @@ const SUITE_INTERNAL_HEADER_NAMES = new Set([
 /**
  * Client request headers a provider is given as they are: content negotiation, the client's
  * own name, idempotency and trace context, and the options of the provider APIs Emberpath
- * speaks. Everything else a client (or a proxy in front of Emberpath) adds stays inside.
+ * speaks (including the session headers a Codex client sends: `session_id`,
+ * `conversation_id`, `originator`). Everything else a client (or a proxy in front of
+ * Emberpath) adds stays inside.
  */
 const CLIENT_REQUEST_HEADER_ALLOWLIST = new Set([
   'accept',
@@ -59,11 +61,14 @@ const CLIENT_REQUEST_HEADER_ALLOWLIST = new Set([
   'anthropic-version',
   'cache-control',
   'content-type',
+  'conversation_id',
   'http-referer',
   'idempotency-key',
   'openai-beta',
   'openai-organization',
   'openai-project',
+  'originator',
+  'session_id',
   'traceparent',
   'tracestate',
   'user-agent',

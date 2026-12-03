@@ -89,8 +89,8 @@
 - **Client request headers sent to providers are an allowlist.** Emberpath used to forward
   every request header except credentials, hop-by-hop and forwarding headers. It now
   forwards only known ones (content negotiation, `user-agent`, idempotency keys, trace
-  context, `x-request-id`, the OpenAI, Anthropic and OpenRouter option headers and the SDKs'
-  `x-stainless-*` headers; the README lists them). A client that relies on another header
+  context, `x-request-id`, the OpenAI, Anthropic and OpenRouter option headers, the Codex
+  session headers and the SDKs' `x-stainless-*` headers; the README lists them). A client that relies on another header
   reaching its provider needs that name in `EMBERPATH_UPSTREAM_REQUEST_HEADER_ALLOW`, or
   `EMBERPATH_UPSTREAM_REQUEST_HEADERS=passthrough` for the old behaviour.
 
