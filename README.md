@@ -172,7 +172,8 @@ variable and how to fix it.
 **Connecting IAM and HiveMem.** Set `HIVE_ROUTER_AUTH_MODE=iam-oidc`,
 `HIVE_IAM_INTERNAL_URL` and `HIVE_ROUTER_IAM_CLIENT_SECRET` (equal to IAM's
 `SEED_HIVE_ROUTER_CLIENT_SECRET`) to sign in through IAM and enable the `/api/iam/*`
-proxy. For the `/api/memory/*` proxy set `HIVEMEM_INTERNAL_URL` and a HiveMem credential.
+proxy. How the proxy is authorized depends on who is at the console: see
+[Identity administration through the console](docs/OATHWEAVE.md#identity-administration-through-the-console). For the `/api/memory/*` proxy set `HIVEMEM_INTERNAL_URL` and a HiveMem credential.
 The self-renewing one is an Oathweave machine client: set `EMBERPATH_HIVEMEM_CLIENT_ID` and
 `EMBERPATH_HIVEMEM_CLIENT_SECRET`, give that client an Oathweave policy with audience `hivemem`
 (`IAM_MACHINE_CLIENT_POLICIES` and `IAM_MACHINE_CLIENT_SECRETS`), and link it in HiveMem's
@@ -255,7 +256,8 @@ clients ──► API plane (API_HOST:API_PORT) ──► providers (OpenAI, Ant
 operators ─► Admin plane (ADMIN_HOST:ADMIN_PORT)
                ├─ other paths       HiveXUI page, or 302 to HIVEXUI_URL (the UI is HiveXUI)
                ├─ /api/*            admin API (session cookie + permission checks)
-               ├─ /api/iam/*        proxied to Oathweave with a server-side client-credentials token
+               ├─ /api/iam/*        proxied to Oathweave with a server-side token: one Oathweave issued for the
+               │                    signed-in person (token exchange), or Emberpath's own client token (OS mode)
                ├─ /api/memory/*     proxied to HiveMem with a self-renewing Oathweave service token
                └─ /v1/*, /dashboard proxied to HiveMem (compatibility paths)
 ```
@@ -424,7 +426,7 @@ These settings keep their Hive IAM names. For HiveXUI single sign-on see
 | `HIVE_ROUTER_IAM_CLIENT_SECRET` | | Secret for that client. Required when `HIVE_ROUTER_AUTH_MODE=iam-oidc`; also enables the `/api/iam/*` proxy. |
 | `HIVE_ROUTER_IAM_REDIRECT_URI` | `PUBLIC_ADMIN_URL/api/auth/oidc/callback` | OIDC redirect URI. |
 | `HIVE_ROUTER_IAM_SCOPES` | `openid profile email` | Scopes requested at sign-in. |
-| `HIVE_ROUTER_IAM_PROXY_SCOPES` | IAM admin scopes | Permissions requested for the server-side proxy token. |
+| `HIVE_ROUTER_IAM_PROXY_SCOPES` | IAM admin scopes | Permissions requested for the server-side proxy token, and the most a token exchanged for a console operator may carry. |
 | `HIVE_ROUTER_IAM_ISSUER` | `hive-iam` | Deprecated: the issuer of security exporter tokens. A native name (Oathweave's `JWT_ISSUER`) stands for `OATHWEAVE_NATIVE_ISSUERS`, an https URL for `OATHWEAVE_ISSUER`; it is used only while that setting is unset, and Emberpath logs a deprecation warning at startup when it is set. |
 | `HIVE_ROUTER_IAM_AUDIENCE` | `hive-router` | Audience required on security exporter tokens (exactly this one audience). |
 | `HIVE_ROUTER_SECURITY_EXPORTER_CLIENT_ID` | `security-exporter` | Oathweave machine client accepted for the security event exporter (`GET /api/security/events`). Its client_credentials token must be signed by `OATHWEAVE_ISSUER` or a native issuer, carry `router:security-events:read`, live at most 15 minutes and carry no session. The key set must be HTTPS; otherwise the exporter answers `503`. |
@@ -496,12 +498,20 @@ browser-issuer tokens. The suite controller sets these; see
 
 - **OS mode** (`HIVE_ROUTER_AUTH_MODE=os`): an allowlisted user signs in with
   their OS password, which is checked through PAM. Every OS-mode operator has
-  full admin rights.
+  full admin rights in Emberpath. Oathweave does not know these operators, so what
+  they do through the IAM proxy and actor onboarding runs with the permissions of
+  Emberpath's own `hive-router` client and no more: it cannot grant or change
+  anything that needs `SUPER_ADMIN` or a permission that client does not hold
+  ([details](docs/OATHWEAVE.md#identity-administration-through-the-console)).
 - **IAM OIDC mode** (`HIVE_ROUTER_AUTH_MODE=iam-oidc`, deprecated, needs
   `EMBERPATH_PASSWORD_RELAY=true`): `POST /api/auth/login`
   passes the password to Oathweave, completes an authorization code + PKCE flow,
-  then checks the username against `HIVE_ROUTER_ADMIN_USERS`. The Oathweave sessions
-  this opens are ended once the sign-in is done. An account with multi-factor
+  then checks the username against `HIVE_ROUTER_ADMIN_USERS`. The Oathweave session of
+  the password check is ended at once. The one opened with Emberpath's own client is
+  kept in Emberpath's memory for the admin session (never in the cookie or the
+  database) and ended on sign-out: Emberpath exchanges it for short-lived tokens that
+  act for this person when they administer identity
+  ([details](docs/OATHWEAVE.md#identity-administration-through-the-console)). An account with multi-factor
   authentication gets `401` with code `MFA_REQUIRED` and its `methods`; repeat the
   request with `mfaCode` set to the current authenticator or a recovery code
   (`/api/auth/reauthenticate` takes `mfaCode` too). Passkey-only accounts sign in
@@ -535,7 +545,9 @@ browser-issuer tokens. The suite controller sets these; see
   one address that fails against many usernames is locked out too.
   Re-authentication is rate-limited in the same way.
 - Browser credentials are never forwarded upstream. The IAM proxy swaps the
-  admin session for a short-lived client-credentials token. The HiveMem proxy
+  admin session for a short-lived server-side token: for an operator signed in
+  through Oathweave, one Oathweave issued for that person; for an OS-mode
+  operator, Emberpath's client-credentials token. The HiveMem proxy
   passes on only HiveMem's own `hivemem_*` cookies, never Emberpath's session
   cookie.
 - Configuration exports never include provider credentials: not the auth
