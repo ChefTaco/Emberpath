@@ -26,23 +26,49 @@ export function modelAllowed(patterns: readonly string[] | undefined, model: str
   return patterns.some((pattern) => (pattern.endsWith('*') ? model.startsWith(pattern.slice(0, -1)) : model === pattern));
 }
 
+/**
+ * An Ollama model listing (`/api/tags`, `/api/ps`) with only the entries the key may use. A
+ * name tagged `:latest` is also matched without the tag, as Ollama resolves it. An answer
+ * that is not such a listing becomes an empty one, so nothing unfiltered gets through.
+ */
+export function filterOllamaListing(text: string, patterns: readonly string[]): string {
+  let listing: unknown;
+  try {
+    listing = JSON.parse(text);
+  } catch {
+    listing = undefined;
+  }
+  if (!listing || typeof listing !== 'object' || !Array.isArray((listing as { models?: unknown }).models)) return JSON.stringify({ models: [] });
+  const allowedName = (name: unknown): boolean => typeof name === 'string'
+    && (modelAllowed(patterns, name) || (name.endsWith(':latest') && modelAllowed(patterns, name.slice(0, -':latest'.length))));
+  const models = (listing as { models: unknown[] }).models.filter((entry) => {
+    if (!entry || typeof entry !== 'object') return false;
+    const { name, model } = entry as { name?: unknown; model?: unknown };
+    return allowedName(name) || allowedName(model);
+  });
+  return JSON.stringify({ ...listing, models });
+}
+
 export function providerAllowed(allowed: readonly string[] | undefined, provider: { id: string; slug: string }): boolean {
   return !allowed || allowed.includes(provider.slug) || allowed.includes(provider.id);
 }
 
 /**
- * Apply the key's allowlists to a routing decision. The model the client named (or the model
- * an alias resolves to) must be allowed, and only allowed providers stay candidates. A
- * request that names no model is allowed only when it reads (GET), such as a model listing.
+ * Apply the key's allowlists to a routing decision. The name routing used (the routing trait
+ * when one is given, which replaces the body's model, otherwise the body's model) or the model
+ * it resolves to must be allowed, and only allowed providers stay candidates. A request that
+ * names no model is allowed only when it reads (GET), such as a model listing.
  */
-export function applyClientKeyAccess(decision: RouteDecision, route: Pick<RouteRequest, 'model' | 'method'>, access: ClientKeyAccess, providers: readonly ProviderRuntime[]): RouteDecision {
+export function applyClientKeyAccess(decision: RouteDecision, route: Pick<RouteRequest, 'model' | 'method' | 'routingTrait'>, access: ClientKeyAccess, providers: readonly ProviderRuntime[]): RouteDecision {
   if (decision.denialReason || (!access.allowedModels && !access.allowedProviders)) return decision;
   if (access.allowedModels) {
-    const named = route.model !== undefined || decision.targetModel !== undefined;
+    // With a trait the body's model plays no part in routing, so it grants nothing here.
+    const requested = route.routingTrait ?? route.model;
+    const named = requested !== undefined || decision.targetModel !== undefined;
     const allowed = named
-      ? modelAllowed(access.allowedModels, route.model) || modelAllowed(access.allowedModels, decision.targetModel)
+      ? modelAllowed(access.allowedModels, requested) || modelAllowed(access.allowedModels, decision.targetModel)
       : route.method === 'GET' || route.method === 'HEAD';
-    if (!allowed) return deny(decision, named ? `This client key may not use model "${route.model ?? decision.targetModel}"` : 'This client key must name a model');
+    if (!allowed) return deny(decision, named ? `This client key may not use model "${requested ?? decision.targetModel}"` : 'This client key must name a model');
   }
   if (access.allowedProviders) {
     const byId = new Map(providers.map((provider) => [provider.id, provider]));

@@ -1,5 +1,25 @@
 # Changelog
 
+## [Unreleased]
+
+### Upgrade notes
+
+- **Keys with `allowedModels` that use routing traits.** A request with a routing trait
+  (`x-hive-routing-trait`, `x-routing-trait` or `/v1/traits/<trait>/...`) is now checked
+  against the trait: the trait's alias name, or the model it resolves to, must be on the
+  key's list. The `model` in the body, which routing ignores when a trait is given, no
+  longer counts. Add the alias name to `allowedModels` for keys that are meant to use a
+  trait. Keys without `allowedModels`, and requests without a trait, are unchanged.
+
+### Security
+
+- A client key with `allowedModels` could reach a model outside its list by naming an
+  allowed model in the body and a routing trait that resolves elsewhere. The key's list is
+  now checked against the name the request routes by. A key that lists an alias can now also
+  use it as a trait, which was refused before.
+- `GET /api/tags` and `GET /api/ps` list only the models a key with `allowedModels` may use.
+  They showed such a key every model on the Ollama backend.
+
 ## [2.13.2] - 2026-12-02
 
 - No database migration and no setting changes; a Hive suite upgrade does not need `--allow-migrations` for Emberpath. Behaves exactly as 2.13.1.

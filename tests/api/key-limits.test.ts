@@ -31,6 +31,9 @@ const upstreams = new Map<string, Upstream>();
 const calls: string[] = [];
 const providerIds: Record<'primary' | 'secondary', string> = { primary: '', secondary: '' };
 const keyIds: Record<string, string> = {};
+let ollamaId = '';
+/** The JSON bodies sent upstream, in call order. */
+const sent: Array<Record<string, unknown>> = [];
 
 const app = createApiApp();
 const keyFor = (name: string) => `ep-${name.padEnd(8, '-')}-limits-0000000000000000`;
@@ -61,19 +64,28 @@ beforeAll(async () => {
   await createKey('budget', { quota: { dailyCostUsd: 0.003 } });
   await createKey('models', { allowedModels: ['synthetic-*'] });
   await createKey('provider', { allowedProviders: ['secondary'] });
+  await createKey('alias', { allowedModels: ['premium'] });
+  await createKey('open', {});
+  // A routing trait: the alias `premium` sends the request to a model outside `synthetic-*`.
+  await prisma.modelAlias.create({ data: { alias: 'premium', upstreamModel: 'other-model' } });
+  ollamaId = (await prisma.provider.create({ data: buildProviderCreateData({ slug: 'ollama', name: 'ollama', kind: ProviderKind.OLLAMA, baseUrl: 'https://ollama.example', maxRetries: 0, priority: 30 }) })).id;
   const realFetch = globalThis.fetch;
   vi.stubGlobal('fetch', async (input: string | URL | Request, init: RequestInit = {}) => {
     const url = String(input instanceof Request ? input.url : input);
     const handler = upstreams.get(url);
     if (!handler) return realFetch(input, init);
     calls.push(url);
+    if (typeof init.body === 'string' || init.body instanceof Uint8Array) {
+      try { sent.push(JSON.parse(typeof init.body === 'string' ? init.body : new TextDecoder().decode(init.body)) as Record<string, unknown>); } catch { /* not JSON */ }
+    }
     return handler(init);
   });
 });
 afterEach(() => {
   upstreams.clear();
   calls.length = 0;
-  for (const id of Object.values(providerIds)) resetProviderCircuit(id);
+  sent.length = 0;
+  for (const id of [...Object.values(providerIds), ollamaId]) resetProviderCircuit(id);
 });
 afterAll(async () => {
   vi.unstubAllGlobals();
@@ -145,6 +157,53 @@ describe('per-key allowlists', () => {
     expect(denied.status).toBe(403);
     expect(await denied.json()).toEqual({ error: 'This client key may not use model "other-model"' });
     expect(calls).toEqual([PRIMARY]);
+  });
+
+  it('deny a routing trait that resolves to a model outside the list, whatever model the body names', async () => {
+    upstreams.set(PRIMARY, () => completion('ok'));
+    const viaHeader = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${keyFor('models')}`, 'content-type': 'application/json', 'x-hive-routing-trait': 'premium' },
+      body: JSON.stringify({ model: 'synthetic-model', messages: [{ role: 'user', content: 'hello' }] }),
+    });
+    expect(viaHeader.status).toBe(403);
+    expect(await viaHeader.json()).toEqual({ error: 'This client key may not use model "premium"' });
+    const viaPath = await app.request('/v1/traits/premium/chat/completions', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${keyFor('models')}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'synthetic-model', messages: [{ role: 'user', content: 'hello' }] }),
+    });
+    expect(viaPath.status).toBe(403);
+    expect(calls).toEqual([]);
+  });
+
+  it('keep a key that lists an alias working when it names that alias, as a model or as a trait', async () => {
+    upstreams.set(PRIMARY, () => completion('ok'));
+    expect((await chat('alias', { model: 'premium' })).status).toBe(200);
+    const viaTrait = await app.request('/v1/traits/premium/chat/completions', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${keyFor('alias')}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'anything', messages: [{ role: 'user', content: 'hello' }] }),
+    });
+    expect(viaTrait.status).toBe(200);
+    expect(sent.map((body) => body.model)).toEqual(['other-model', 'other-model']);
+    // The alias's upstream model is not on the key's list when named directly.
+    expect((await chat('alias', { model: 'other-model' })).status).toBe(403);
+  });
+
+  it('filter the Ollama model listings for a key with a model list', async () => {
+    const listing = { models: [{ name: 'synthetic-small:latest', model: 'synthetic-small:latest' }, { name: 'other-model:latest', model: 'other-model:latest' }, { name: 'premium:latest', model: 'premium:latest' }] };
+    for (const path of ['/api/tags', '/api/ps']) {
+      upstreams.set(`https://ollama.example${path}`, () => Response.json(listing));
+      const names = async (name: string) => {
+        const response = await app.request(path, { headers: { authorization: `Bearer ${keyFor(name)}` } });
+        expect(response.status).toBe(200);
+        return ((await response.json()) as { models: Array<{ name: string }> }).models.map((entry) => entry.name);
+      };
+      expect(await names('models')).toEqual(['synthetic-small:latest']);
+      expect(await names('alias')).toEqual(['premium:latest']);
+      expect(await names('open')).toEqual(['synthetic-small:latest', 'other-model:latest', 'premium:latest']);
+    }
   });
 
   it('route only to allowed providers', async () => {

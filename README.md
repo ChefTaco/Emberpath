@@ -619,11 +619,16 @@ behaves as before):
   running can take the key a little past the budget, and requests without a known price
   (no declared price, or estimated usage) count as nothing.
 - `allowedModels` lists model or alias names, or prefixes ending in `*`. A request may use a
-  model when the name it sends, or the model an alias resolves to, is listed; a request
-  without a model is allowed only for reads. Other requests get `403`.
+  model when the name it routes by, or the model that name resolves to, is listed; a request
+  without a model is allowed only for reads. Other requests get `403`. With a routing trait
+  (`x-hive-routing-trait` or `/v1/traits/<trait>/...`) the trait is the name the request
+  routes by and the `model` in the body counts for nothing, so list the trait's alias (or
+  the model it resolves to) for keys that use traits.
 - `allowedProviders` lists provider slugs or IDs; only those are candidates for the key's
   requests, and a request that only other providers could serve gets `403`.
-- `GET /v1/models` lists only the models and providers the key may use.
+- `GET /v1/models` lists only the models and providers the key may use, and the Ollama
+  listings `GET /api/tags` and `GET /api/ps` show a key with `allowedModels` only its models
+  (a name tagged `:latest` also matches an entry without the tag).
 
 ## Testing
 

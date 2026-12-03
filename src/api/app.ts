@@ -11,7 +11,7 @@ import { HTTPException } from 'hono/http-exception';
 import { decodeInferenceBody } from './request-body.js';
 import { outputAllowance } from './output-allowance.js';
 import { CACHE_HEADER, lookupCachedResponse, planResponseCache, storeCachedResponse, type CachedResponse } from './response-cache.js';
-import { acquireKeySlot, applyClientKeyAccess, modelAllowed, readClientKeyAccess, type ClientKeyAccess } from '../security/key-access.js';
+import { acquireKeySlot, applyClientKeyAccess, filterOllamaListing, modelAllowed, readClientKeyAccess, type ClientKeyAccess } from '../security/key-access.js';
 import type { Context } from 'hono';
 import { ZodError } from 'zod';
 import type { AppVariables } from '../types/app.js';
@@ -290,6 +290,9 @@ function estimateUsage(route: RouteRequest, responseBody?: string, reasoningBody
     reasoningTokens: roughTokens(reasoningText),
   };
 }
+
+/** Native Ollama routes that list the backend's models. */
+const OLLAMA_LISTING_PATHS = new Set(['/api/tags', '/api/ps']);
 
 const CLIENT_DISCONNECTED = 'Client disconnected before a provider responded';
 
@@ -668,7 +671,8 @@ async function executeRoute(
   }
 
   const providers = await listProviderRuntimes();
-  const decision = applyClientKeyAccess(await resolveRoute(route, providers), route, readClientKeyAccess(clientKey?.metadataJson), providers);
+  const keyAccess = readClientKeyAccess(clientKey?.metadataJson);
+  const decision = applyClientKeyAccess(await resolveRoute(route, providers), route, keyAccess, providers);
   const attribution = inboundAttribution(route);
 
   const trace = await startTrace({
@@ -883,6 +887,11 @@ async function executeRoute(
   const upstreamText = await execution.response.text();
   const usage = execution.usage ?? estimateUsage(route, upstreamText, execution.reasoningText);
   let responseText = upstreamText;
+  // An Ollama listing names every model on the backend: a key with a model list sees its own.
+  if (keyAccess.allowedModels && route.endpointKind === 'ollama.native' && OLLAMA_LISTING_PATHS.has(route.path) && execution.response.ok) {
+    responseText = filterOllamaListing(upstreamText, keyAccess.allowedModels);
+    if (responseText !== upstreamText) responseHeaders.delete('content-length');
+  }
   let supplementalUsage: Parameters<typeof finalizeTrace>[0]['supplementalUsage'];
   if (telemetryPlan) {
     const measured = await measureCognitiveSignals({
