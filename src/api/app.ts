@@ -4,6 +4,7 @@ import { metadata } from '../release/runtime.js';
 import { packageRoot as releasePackageRoot } from '../config/paths.js';
 import { sqliteWrite } from '../storage/sqlite-write.js';
 import { observeStream } from "./observed-stream.js";
+import { withClientStreamLimits, type StreamCutReason } from './client-stream-limits.js';
 import { needsStreamUsageRequest, ollamaNativeUsage, withoutUsageOnlyEvents, withStreamUsageRequest } from './stream-usage.js';
 import { TraceOutcome } from '../generated/prisma/client.js';
 import { Hono } from 'hono';
@@ -613,6 +614,32 @@ function noteStreamedSignals(plan: TelemetryPlan | undefined, traceId: string, r
   });
 }
 
+/**
+ * Relay a provider stream to the client under the client stall timeout and the stream
+ * lifetime limit, so a client that stops reading cannot keep a provider slot. A cut is
+ * recorded on the trace; the trace itself ends as a failed stream.
+ */
+function relayToClient(context: Context<{ Variables: AppVariables }>, stream: ReadableStream<Uint8Array>, traceId: string): ReadableStream<Uint8Array> {
+  const env = loadEnv();
+  const limits = { stallTimeoutMs: env.EMBERPATH_CLIENT_STALL_TIMEOUT_MS, maxLifetimeMs: env.EMBERPATH_STREAM_MAX_LIFETIME_MS };
+  return withClientStreamLimits(stream, limits, (reason: StreamCutReason) => {
+    const limitMs = reason === 'client_stalled' ? limits.stallTimeoutMs : limits.maxLifetimeMs;
+    const message = reason === 'client_stalled'
+      ? `Stream cut: the client took no data for ${limitMs} ms`
+      : `Stream cut: it ran longer than ${limitMs} ms`;
+    void addTraceEvent(traceId, { type: 'stream.cut', phase: 'execution', message, data: { reason, limitMs } }).catch((error) => {
+      log('error', 'Failed to record a cut stream', { error: error instanceof Error ? error.message : String(error) });
+    });
+    // A stalled client is not reading, so it would not see the failed stream: close its
+    // connection (the Node server passes the response as `outgoing`), which also frees the
+    // key's in-flight slot.
+    const outgoing = (context.env as { outgoing?: { destroy?: () => void } } | undefined)?.outgoing;
+    try {
+      outgoing?.destroy?.();
+    } catch { /* already closed */ }
+  });
+}
+
 /** The upstream response headers the client is given (see `clientResponseHeaderName`). */
 function copyResponseHeaders(headers: Headers): Headers {
   const env = loadEnv();
@@ -822,7 +849,10 @@ async function executeRoute(
   const answeredModel = execution.providerModel ?? decision.targetModel ?? route.model;
   if (execution.tracePromise) {
     noteStreamedSignals(telemetryPlan, trace.traceId, route, provider, answeredModel, responseHeaders);
-    const response = new Response(askStreamUsage && execution.response.body ? withoutUsageOnlyEvents(execution.response.body) : execution.response.body, {
+    const relayed = execution.response.body
+      ? relayToClient(context, askStreamUsage ? withoutUsageOnlyEvents(execution.response.body) : execution.response.body, trace.traceId)
+      : null;
+    const response = new Response(relayed, {
       status: execution.response.status,
       headers: responseHeaders,
     });
@@ -925,7 +955,7 @@ async function executeRoute(
       log('error', 'Failed to capture SSE trace', { error: error instanceof Error ? error.message : String(error) });
     });
 
-    return new Response(askStreamUsage ? withoutUsageOnlyEvents(observed.stream) : observed.stream, {
+    return new Response(relayToClient(context, askStreamUsage ? withoutUsageOnlyEvents(observed.stream) : observed.stream, trace.traceId), {
       status: execution.response.status,
       headers: responseHeaders,
     });
@@ -1018,13 +1048,14 @@ async function executeRoute(
 }
 
 /**
- * Run a request inside the calling key's in-flight limit (`quota.maxInFlight`): the slot is
+ * Run a request inside the calling key's in-flight limit: the key's own `quota.maxInFlight`
+ * when it sets one (0 lifts the limit), otherwise `EMBERPATH_KEY_MAX_IN_FLIGHT`. The slot is
  * held until the response body, stream included, has ended.
  */
 async function withKeyInFlightLimit(context: Context<{ Variables: AppVariables }>, run: () => Promise<Response>): Promise<Response> {
   const clientKey = context.get('clientApiKey');
-  const max = clientKey ? readClientKeyQuota(clientKey.metadataJson).maxInFlight : undefined;
-  if (!clientKey || max === undefined) return run();
+  const max = clientKey ? readClientKeyQuota(clientKey.metadataJson).maxInFlight ?? loadEnv().EMBERPATH_KEY_MAX_IN_FLIGHT : undefined;
+  if (!clientKey || max === undefined || max <= 0) return run();
   const release = acquireKeySlot(clientKey.id, max);
   if (!release) {
     requestCounter.inc({ plane: 'api', route: `${context.req.method} ${context.req.path}`, method: context.req.method, status: '429', provider: 'quota', outcome: 'quota_exceeded' });

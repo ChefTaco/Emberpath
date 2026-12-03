@@ -78,6 +78,7 @@ export type TraceEventInput =
   | { type: 'provider.ineligible'; phase: 'routing'; message: string; data: { provider: string; backend?: string | undefined } }
   | { type: 'telemetry.logprobs_rejected'; phase: 'execution'; message: string; data: { providerId: string; status: number } }
   | { type: 'usage.stream_usage_rejected'; phase: 'execution'; message: string; data: { providerId: string; status: number } }
+  | { type: 'stream.cut'; phase: 'execution'; message: string; data: { reason: 'client_stalled' | 'stream_lifetime'; limitMs: number } }
   | { type: 'telemetry.cognitive_signals'; phase: 'execution'; message: string; data: CognitiveSignalsEnvelope };
 
 export interface FinalizeTraceInput {

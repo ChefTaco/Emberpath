@@ -49,6 +49,23 @@ describe('environment defaults for a fresh install', () => {
   });
 });
 
+describe('defaults that bound how long one client can hold provider capacity', () => {
+  it('bound the provider wait queue, a key\'s requests in flight and a stalled stream', () => {
+    const env = parseEnv({ HIVE_ROUTER_SECRET: secret });
+    expect(env.EMBERPATH_PROVIDER_QUEUE_MAX).toBe(512);
+    expect(env.EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS).toBe(3_600_000);
+    expect(env.EMBERPATH_KEY_MAX_IN_FLIGHT).toBe(64);
+    expect(env.EMBERPATH_CLIENT_STALL_TIMEOUT_MS).toBe(120_000);
+    // No fixed lifetime by default: a long generation whose client keeps reading is never cut.
+    expect(env.EMBERPATH_STREAM_MAX_LIFETIME_MS).toBe(0);
+  });
+
+  it('can each be turned off with 0', () => {
+    const env = parseEnv({ HIVE_ROUTER_SECRET: secret, EMBERPATH_PROVIDER_QUEUE_MAX: '0', EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS: '0', EMBERPATH_KEY_MAX_IN_FLIGHT: '0', EMBERPATH_CLIENT_STALL_TIMEOUT_MS: '0' });
+    expect([env.EMBERPATH_PROVIDER_QUEUE_MAX, env.EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS, env.EMBERPATH_KEY_MAX_IN_FLIGHT, env.EMBERPATH_CLIENT_STALL_TIMEOUT_MS]).toEqual([0, 0, 0, 0]);
+  });
+});
+
 describe('configuration errors', () => {
   it('names the missing secret and how to create one, on a single line', () => {
     const { env, problems } = inspectEnv({});

@@ -191,9 +191,17 @@ export const envSchema = z.object({
   // the address forwarded to Oathweave and HiveMem): IPs, CIDRs, host names, loopback or none.
   EMBERPATH_TRUSTED_PROXIES: z.string().default(DEFAULT_TRUSTED_PROXIES).refine(isValidTrustedProxies, { error: TRUSTED_PROXIES_ERROR }),
   // Per-provider wait queue for a concurrency slot: at most this many waiting requests and this
-  // long a wait (0 = no limit, the default). A request turned away tries the next candidate.
-  EMBERPATH_PROVIDER_QUEUE_MAX: z.coerce.number().int().min(0).max(1_000_000).default(0),
-  EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS: z.coerce.number().int().min(0).max(3_600_000).default(0),
+  // long a wait (0 = no limit). A request turned away tries the next candidate.
+  EMBERPATH_PROVIDER_QUEUE_MAX: z.coerce.number().int().min(0).max(1_000_000).default(512),
+  EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS: z.coerce.number().int().min(0).max(3_600_000).default(3_600_000),
+  // Requests one client key may have running at once (waiting for a provider slot included)
+  // when its metadata sets no quota.maxInFlight; 0 = no limit.
+  EMBERPATH_KEY_MAX_IN_FLIGHT: z.coerce.number().int().min(0).max(1_000_000).default(64),
+  // A relayed stream is cut when its client takes no data for this long (0 = never). The
+  // timer runs only while data is waiting for the client, never while the provider generates.
+  EMBERPATH_CLIENT_STALL_TIMEOUT_MS: z.coerce.number().int().min(0).max(3_600_000).default(120_000),
+  // Longest a relayed stream may run at all (0 = no limit, the default).
+  EMBERPATH_STREAM_MAX_LIFETIME_MS: z.coerce.number().int().min(0).max(86_400_000).default(0),
   // Circuit breaker: this many failures within the window open a provider's circuit for the
   // open period; then one trial request decides whether it closes or opens again.
   EMBERPATH_CIRCUIT_FAILURE_THRESHOLD: z.coerce.number().int().min(1).max(1_000).default(3),

@@ -470,8 +470,11 @@ browser-issuer tokens. The suite controller sets these; see
 
 | Variable | Default | Description |
 |---|---|---|
-| `EMBERPATH_PROVIDER_QUEUE_MAX` | `0` | Most requests that may wait for one provider's `concurrency` slot; `0` means no limit. A request turned away tries the next candidate provider (or gets `503`) and does not count against the provider's circuit. |
-| `EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS` | `0` | Longest wait for a provider slot; `0` means no limit. A request whose client disconnects always leaves the queue. |
+| `EMBERPATH_PROVIDER_QUEUE_MAX` | `512` | Most requests that may wait for one provider's `concurrency` slot; `0` means no limit. A request turned away tries the next candidate provider (or gets `503`) and does not count against the provider's circuit. |
+| `EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS` | `3600000` | Longest wait for a provider slot (one hour by default); `0` means no limit. A request whose client disconnects always leaves the queue. |
+| `EMBERPATH_KEY_MAX_IN_FLIGHT` | `64` | Requests one client key may have running at once, streams and requests waiting for a provider slot included, in this Emberpath process; one more answers `429` with `x-hive-quota-exceeded: maxInFlight`. A key's own `quota.maxInFlight` replaces it (`0` there lifts the limit for that key). `0` means no default limit. To keep one key from holding every slot of a provider, set it (or the key's own limit) below that provider's `concurrency`. |
+| `EMBERPATH_CLIENT_STALL_TIMEOUT_MS` | `120000` | A relayed stream is cut, and its provider slot freed, when the client takes no data for this long. The timer runs only while data is waiting for the client, never while the provider is generating, so it does not limit how long a generation may take. `0` turns it off. |
+| `EMBERPATH_STREAM_MAX_LIFETIME_MS` | `0` | Longest a relayed stream may run at all; `0` (the default) means no limit. Set it only if no legitimate generation runs longer: it also stops a client that reads a stream very slowly on purpose. |
 | `EMBERPATH_CIRCUIT_FAILURE_THRESHOLD` | `3` | Failures within the window that open a provider's circuit. |
 | `EMBERPATH_CIRCUIT_WINDOW_MS` | `60000` | Rolling window in which failures count; older ones are forgotten. |
 | `EMBERPATH_CIRCUIT_OPEN_MS` | `30000` | How long an open circuit skips the provider. Then one trial request goes through: a success closes the circuit, a failure opens it again. |
@@ -612,7 +615,9 @@ behaves as before):
   seconds (tokens as reserved, then as the provider reported them). Exceeding them answers
   `429` with `retry-after: 60`.
 - `maxInFlight` caps the key's requests running at once, streams included, in this
-  Emberpath process; one more answers `429` with `x-hive-quota-exceeded: maxInFlight`.
+  Emberpath process; one more answers `429` with `x-hive-quota-exceeded: maxInFlight`. A key
+  without it gets `EMBERPATH_KEY_MAX_IN_FLIGHT` (64 by default); `0` lifts the limit for
+  the key.
 - `dailyCostUsd` and `monthlyCostUsd` (UTC) stop the key once its spend reaches the budget.
   Spend comes from the operator-declared provider prices (`inputCostPerMillionTokens` and
   `outputCostPerMillionTokens`) and is known only after a request ends, so requests already

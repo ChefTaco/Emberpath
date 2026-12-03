@@ -42,7 +42,7 @@ const post = (path: string, payload: Record<string, unknown>, key = clientKey) =
   headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
   body: JSON.stringify(payload),
 });
-const chat = (payload: Record<string, unknown> = {}) => post('/v1/chat/completions', { model: 'synthetic-model', messages: [{ role: 'user', content: 'hello' }], ...payload });
+const chat = (payload: Record<string, unknown> = {}, key = clientKey) => post('/v1/chat/completions', { model: 'synthetic-model', messages: [{ role: 'user', content: 'hello' }], ...payload }, key);
 const completion = (text: string, headers: Record<string, string> = {}) => Response.json(
   { id: 'chatcmpl-1', choices: [{ message: { role: 'assistant', content: text } }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } },
   { headers },
@@ -118,6 +118,143 @@ describe('provider wait queue', () => {
       await queued;
       slots.release();
       env.EMBERPATH_PROVIDER_QUEUE_MAX = saved;
+    }
+  });
+});
+
+describe('a client that stops reading a stream', () => {
+  const openStream = () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"a"}}]}\n\n'));
+      controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"b"}}]}\n\n'));
+      // Never closed: the provider keeps generating for as long as it is read.
+    },
+  }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  const slots = async () => {
+    const primary = await prisma.provider.findUniqueOrThrow({ where: { id: providerIds.primary } });
+    return getSemaphore({ id: primary.id, concurrency: primary.concurrency } as never);
+  };
+  const until = async (condition: () => boolean | Promise<boolean>) => {
+    for (let attempt = 0; attempt < 300 && !(await condition()); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  };
+
+  it('loses the stream and its provider slot after the stall timeout', async () => {
+    const env = loadEnv();
+    const saved = env.EMBERPATH_CLIENT_STALL_TIMEOUT_MS;
+    env.EMBERPATH_CLIENT_STALL_TIMEOUT_MS = 40;
+    try {
+      upstreams.set(PRIMARY, openStream);
+      // The Node server hands the handler its response object, which owns the connection.
+      let connectionClosed = false;
+      const response = await app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${clientKey}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'synthetic-model', messages: [{ role: 'user', content: 'hello' }], stream: true }),
+      }, { outgoing: { destroy: () => { connectionClosed = true; } } });
+      const reader = response.body!.getReader();
+      expect((await reader.read()).done).toBe(false);
+      const pool = await slots();
+      expect(pool.stats.active).toBe(1);
+      // The client reads nothing more.
+      await until(() => pool.stats.active === 0);
+      expect(pool.stats.active).toBe(0);
+      expect(connectionClosed).toBe(true);
+      await expect((async () => { for (;;) if ((await reader.read()).done) return; })()).rejects.toThrow('Client took no data for 40 ms');
+      let trace = await prisma.trace.findFirstOrThrow({ orderBy: { startedAt: 'desc' }, include: { events: true } });
+      await until(async () => {
+        trace = await prisma.trace.findFirstOrThrow({ orderBy: { startedAt: 'desc' }, include: { events: true } });
+        return trace.outcome === 'STREAM_FAILED' && trace.events.some((event) => event.type === 'stream.cut');
+      });
+      expect(trace.outcome).toBe('STREAM_FAILED');
+      expect(trace.events.find((event) => event.type === 'stream.cut')?.dataJson).toContain('client_stalled');
+      // The slot is free for the next request.
+      upstreams.set(PRIMARY, () => completion('next'));
+      expect((await chat()).status).toBe(200);
+    } finally {
+      env.EMBERPATH_CLIENT_STALL_TIMEOUT_MS = saved;
+    }
+  });
+
+  it('keeps a stream whose client reads, however long the provider takes between chunks', async () => {
+    const env = loadEnv();
+    const saved = env.EMBERPATH_CLIENT_STALL_TIMEOUT_MS;
+    env.EMBERPATH_CLIENT_STALL_TIMEOUT_MS = 40;
+    try {
+      upstreams.set(PRIMARY, () => new Response(new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"a"}}]}\n\n'));
+          // A provider pause longer than the stall timeout: the client is waiting, not stalling.
+          await new Promise((resolve) => setTimeout(resolve, 120));
+          controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
+          controller.close();
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+      const response = await chat({ stream: true });
+      expect(await response.text()).toContain('[DONE]');
+    } finally {
+      env.EMBERPATH_CLIENT_STALL_TIMEOUT_MS = saved;
+    }
+  });
+
+  it('is cut at the stream lifetime limit when one is set', async () => {
+    const env = loadEnv();
+    const saved = env.EMBERPATH_STREAM_MAX_LIFETIME_MS;
+    env.EMBERPATH_STREAM_MAX_LIFETIME_MS = 40;
+    try {
+      upstreams.set(PRIMARY, openStream);
+      const response = await chat({ stream: true });
+      await expect(response.text()).rejects.toThrow('Stream ran longer than 40 ms');
+      const pool = await slots();
+      await until(() => pool.stats.active === 0);
+      expect(pool.stats.active).toBe(0);
+    } finally {
+      env.EMBERPATH_STREAM_MAX_LIFETIME_MS = saved;
+    }
+  });
+});
+
+describe('default per-key in-flight limit', () => {
+  it('applies to a key without its own limit and is lifted by the key\'s own maxInFlight of 0', async () => {
+    const env = loadEnv();
+    const saved = { inFlight: env.EMBERPATH_KEY_MAX_IN_FLIGHT, queueTimeout: env.EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS };
+    env.EMBERPATH_KEY_MAX_IN_FLIGHT = 1;
+    // A short queue wait, so a request that finds the first provider busy moves on to the second.
+    env.EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS = 20;
+    // A key of its own, so responses other tests left unread do not count here.
+    const plainKey = 'ep-plain0-000000000000000000000001';
+    await prisma.clientApiKey.create({ data: { name: 'plain', keyPrefix: plainKey.slice(0, 8), keyHash: hashValue(plainKey), metadataJson: '{}' } });
+    const exemptKey = 'ep-exempt-000000000000000000000001';
+    await prisma.clientApiKey.create({ data: { name: 'exempt', keyPrefix: exemptKey.slice(0, 8), keyHash: hashValue(exemptKey), metadataJson: JSON.stringify({ quota: { maxInFlight: 0 } }) } });
+    let close!: () => void;
+    try {
+      upstreams.set(PRIMARY, () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"a"}}]}\n\n'));
+          close = () => controller.close();
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+      upstreams.set(SECONDARY, () => completion('from secondary'));
+      const first = await chat({ stream: true }, plainKey);
+      expect(first.status).toBe(200);
+      const reader = first.body!.getReader();
+      await reader.read();
+
+      // The same key again: refused at once, before it could wait for a provider.
+      const refused = await chat({}, plainKey);
+      expect(refused.status).toBe(429);
+      expect(refused.headers.get('x-hive-quota-exceeded')).toBe('maxInFlight');
+
+      // A key whose own limit is 0 runs two requests at once.
+      const exempt = await Promise.all([1, 2].map(() => post('/v1/chat/completions', { model: 'synthetic-model', messages: [] }, exemptKey)));
+      expect(exempt.map((response) => response.status)).toEqual([200, 200]);
+
+      close();
+      while (!(await reader.read()).done) { /* drain */ }
+      upstreams.set(PRIMARY, () => completion('again'));
+      expect((await chat({}, plainKey)).status).toBe(200);
+    } finally {
+      env.EMBERPATH_KEY_MAX_IN_FLIGHT = saved.inFlight;
+      env.EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS = saved.queueTimeout;
     }
   });
 });

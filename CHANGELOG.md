@@ -29,8 +29,32 @@
   usage chunk. A provider that answers `400` or `422` to the option is asked again without
   it (one more upstream request), and the answer is then charged by estimate.
 
+- **New limits on how much provider capacity one client can hold.** Four defaults change or
+  are new; each is a setting, and `0` restores the old unlimited behaviour:
+  - `EMBERPATH_KEY_MAX_IN_FLIGHT` (new, default `64`): a client key without its own
+    `quota.maxInFlight` may have 64 requests running at once (streams and requests waiting
+    for a provider included). One more answers `429` with `retry-after: 1` and
+    `x-hive-quota-exceeded: maxInFlight`. A client that sends more than 64 requests at once
+    with one key needs a higher value, or `quota.maxInFlight` on that key (`0` lifts the
+    limit for the key).
+  - `EMBERPATH_CLIENT_STALL_TIMEOUT_MS` (new, default `120000`): a relayed stream whose
+    client takes no data for two minutes is cut and its connection closed. The timer runs
+    only while data is waiting for the client, so a long generation whose client keeps
+    reading is never cut.
+  - `EMBERPATH_PROVIDER_QUEUE_MAX` now defaults to `512` (was `0`, no limit) and
+    `EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS` to `3600000`, one hour (was `0`, no limit). A
+    request turned away tries the next candidate provider or gets `503`, as before when the
+    settings were set by hand. An installation that sets either value keeps its value.
+  - `EMBERPATH_STREAM_MAX_LIFETIME_MS` (new, default `0`, off): an optional hard limit on how
+    long a relayed stream may run.
+
 ### Security
 
+- One client key could hold every `concurrency` slot of a provider by opening streams and not
+  reading them, and requests waiting for a slot queued without limit. A stream whose client
+  stops reading is now cut after `EMBERPATH_CLIENT_STALL_TIMEOUT_MS` and its slot freed, a
+  key has a default in-flight limit, and the provider wait queue is bounded by default. A cut
+  is recorded on the trace as a `stream.cut` event.
 - A client key with a spend budget could stream without `stream_options.include_usage`, or
   use a native Ollama route, and have the request count as nothing. Streams now ask the
   provider for usage, native Ollama generations are charged the token counts Ollama reports
