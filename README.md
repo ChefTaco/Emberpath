@@ -991,7 +991,10 @@ observation: a profile (`standard`, `coding`, `hard`, `internet_data`,
 `dangerous`) plus injection and NSFW probabilities.
 
 Shadow mode never rewrites, reroutes or blocks requests. Multimodal requests
-and inputs larger than 24,000 bytes are skipped. Errors and timeouts are
+and inputs larger than 24,000 bytes are skipped. So are the requests of a client
+key that has an `allowedProviders` list or `tracePrivacy: "metadata-only"`: such
+a key's prompts go only to the providers it is allowed, and the trace records
+the observation as skipped with reason `key_restricted`. Errors and timeouts are
 recorded as unavailable, never as safe. Shadow calls add latency and provider
 cost, and that cost does not count toward client quotas.
 

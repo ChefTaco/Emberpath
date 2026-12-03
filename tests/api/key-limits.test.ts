@@ -234,6 +234,42 @@ describe('per-key USD budget on streams', () => {
   });
 });
 
+describe('shadow decision model', () => {
+  it('is not shown the prompts of a key that limits its providers or keeps bodies out of traces', async () => {
+    const { loadEnv } = await import('../../src/config/env.js');
+    const { TYPESAFE_DECISION_ENDPOINT } = await import('../../src/routing/typesafe.js');
+    await createKey('private', { tracePrivacy: 'metadata-only' });
+    const env = loadEnv();
+    const saved = { key: env.HIVE_TYPESAFE_AI_KEY, mode: env.HIVE_ROUTER_DECISION_MODE };
+    env.HIVE_TYPESAFE_AI_KEY = 'fixture-decision-key';
+    env.HIVE_ROUTER_DECISION_MODE = 'shadow';
+    try {
+      const decision = () => Response.json({ model: 'jev-fixture', answers: { profile: { type: 'choice', choice: 'standard' }, injection: { type: 'noul', noul: 0 }, nsfw: { type: 'noul', noul: 0 } }, usage: { input_tokens: 1, output_tokens: 0 } });
+      const observation = async () => {
+        const trace = await prisma.trace.findFirstOrThrow({ orderBy: { startedAt: 'desc' } });
+        const found = (JSON.parse(trace.decisionJson ?? '{}') as { observations: Array<{ name: string; details?: string }> }).observations.find((entry) => entry.name === 'jev-decision');
+        return found?.details ? JSON.parse(found.details) as Record<string, unknown> : undefined;
+      };
+      for (const name of ['provider', 'private']) {
+        upstreams.set(TYPESAFE_DECISION_ENDPOINT, decision);
+        upstreams.set(PRIMARY, () => completion('ok'));
+        upstreams.set(SECONDARY, () => completion('ok'));
+        expect((await chat(name)).status, name).toBe(200);
+        expect(calls, name).not.toContain(TYPESAFE_DECISION_ENDPOINT);
+        expect(await observation(), name).toEqual({ status: 'skipped', reason: 'key_restricted' });
+        calls.length = 0;
+      }
+      // A key without those restrictions is classified as before.
+      expect((await chat('open')).status).toBe(200);
+      expect(calls).toContain(TYPESAFE_DECISION_ENDPOINT);
+      expect(await observation()).toMatchObject({ status: 'ok' });
+    } finally {
+      env.HIVE_TYPESAFE_AI_KEY = saved.key;
+      env.HIVE_ROUTER_DECISION_MODE = saved.mode;
+    }
+  });
+});
+
 describe('per-key allowlists', () => {
   it('deny a model outside the key\'s list and allow a matching prefix', async () => {
     upstreams.set(PRIMARY, () => completion('ok'));

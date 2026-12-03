@@ -20,6 +20,17 @@ export function readClientKeyAccess(metadataJson: string | null | undefined): Cl
   return { allowedModels: stringList(metadata.allowedModels), allowedProviders: stringList(metadata.allowedProviders) };
 }
 
+/**
+ * Whether a key's requests may be shown to the shadow decision model, an outside service
+ * that receives the prompt. Not for a key that limits its providers (the operator chose
+ * where its prompts may go) or that keeps bodies out of traces (`tracePrivacy:
+ * "metadata-only"`).
+ */
+export function allowsShadowDecision(metadataJson: string | null | undefined): boolean {
+  const metadata = safeJsonParse<{ allowedProviders?: unknown; tracePrivacy?: unknown }>(metadataJson ?? null, {});
+  return !Array.isArray(metadata.allowedProviders) && metadata.tracePrivacy !== 'metadata-only';
+}
+
 export function modelAllowed(patterns: readonly string[] | undefined, model: string | undefined): boolean {
   if (!patterns) return true;
   if (!model) return false;

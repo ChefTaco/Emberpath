@@ -6,7 +6,18 @@ import type { RouteObservation, RouteRequest } from '../providers/types.js';
 import { safeJsonParse } from '../utils/json.js';
 import type { HeuristicAction } from './types.js';
 
-export async function evaluateHeuristics(route: RouteRequest): Promise<RouteObservation[]> {
+/** The routes the shadow decision model looks at. */
+const SHADOW_DECISION_ENDPOINT_KINDS = new Set(['v1.chat.completions', 'v1.responses', 'v1.completions']);
+
+export interface HeuristicOptions {
+  /**
+   * False keeps the request away from the shadow decision model, which is an outside service:
+   * the calling key restricts where its prompts may go (see `allowsShadowDecision`).
+   */
+  shadowDecision?: boolean | undefined;
+}
+
+export async function evaluateHeuristics(route: RouteRequest, options: HeuristicOptions = {}): Promise<RouteObservation[]> {
   const rules = await prisma.heuristicRule.findMany({
     where: { enabled: true },
     orderBy: { score: 'desc' },
@@ -83,6 +94,12 @@ export async function evaluateHeuristics(route: RouteRequest): Promise<RouteObse
 
   const env = loadEnv();
   if ((env.HIVE_TYPESAFE_AI_KEY || env.HIVE_ROUTER_OPENROUTER_KEY) && env.HIVE_ROUTER_DECISION_MODE === "shadow") {
+    if (options.shadowDecision === false) {
+      if (SHADOW_DECISION_ENDPOINT_KINDS.has(route.endpointKind)) {
+        observations.push({ name: env.HIVE_TYPESAFE_AI_KEY ? 'jev-decision' : 'openrouter-decision', category: 'decisioning', score: 0, action: 'trace-detail', details: JSON.stringify({ status: 'skipped', reason: 'key_restricted' }) });
+      }
+      return observations;
+    }
     observations.push(...await jevDecisionObservations(route, {
       typesafe: env.HIVE_TYPESAFE_AI_KEY ? { apiKey: env.HIVE_TYPESAFE_AI_KEY, model: env.HIVE_TYPESAFE_AI_MODEL, timeoutMs: env.HIVE_ROUTER_DECISION_TIMEOUT_MS } : undefined,
       openrouter: env.HIVE_ROUTER_OPENROUTER_KEY ? { apiKey: env.HIVE_ROUTER_OPENROUTER_KEY, model: env.HIVE_ROUTER_DECISION_MODEL, timeoutMs: env.HIVE_ROUTER_DECISION_TIMEOUT_MS } : undefined,

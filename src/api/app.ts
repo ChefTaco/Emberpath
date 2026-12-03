@@ -14,7 +14,7 @@ import { routePath } from 'hono/route';
 import { decodeInferenceBody } from './request-body.js';
 import { outputAllowance } from './output-allowance.js';
 import { CACHE_HEADER, lookupCachedResponse, planResponseCache, storeCachedResponse, type CachedResponse } from './response-cache.js';
-import { acquireKeySlot, applyClientKeyAccess, filterOllamaListing, modelAllowed, readClientKeyAccess, type ClientKeyAccess } from '../security/key-access.js';
+import { acquireKeySlot, allowsShadowDecision, applyClientKeyAccess, filterOllamaListing, modelAllowed, readClientKeyAccess, type ClientKeyAccess } from '../security/key-access.js';
 import type { Context } from 'hono';
 import { ZodError } from 'zod';
 import type { AppVariables } from '../types/app.js';
@@ -801,7 +801,7 @@ async function executeRoute(
 
   const providers = await listProviderRuntimes();
   const keyAccess = readClientKeyAccess(clientKey?.metadataJson);
-  const decision = applyClientKeyAccess(await resolveRoute(route, providers), route, keyAccess, providers);
+  const decision = applyClientKeyAccess(await resolveRoute(route, providers, undefined, { shadowDecision: allowsShadowDecision(clientKey?.metadataJson) }), route, keyAccess, providers);
   const attribution = inboundAttribution(route);
 
   const trace = await startTrace({
@@ -1230,7 +1230,7 @@ async function executeDecisions(context: Context<{ Variables: AppVariables }>): 
   // Images are judged per backend by the planner, which names the feature when
   // a backend cannot take them, so they do not filter candidates here.
   const clientKey = context.get('clientApiKey');
-  const decision = applyClientKeyAccess(await resolveRoute({ ...route, modalities: [] }, providers), route, readClientKeyAccess(clientKey?.metadataJson), providers);
+  const decision = applyClientKeyAccess(await resolveRoute({ ...route, modalities: [] }, providers, undefined, { shadowDecision: allowsShadowDecision(clientKey?.metadataJson) }), route, readClientKeyAccess(clientKey?.metadataJson), providers);
   const attribution = inboundAttribution(route);
   const trace = await startTrace({
     requestId: route.requestId,

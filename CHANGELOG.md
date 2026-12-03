@@ -71,8 +71,17 @@
   list the proxy in `EMBERPATH_TRUSTED_PROXIES` so clients are told apart; `0` turns the
   limit off.
 
+- **Shadow decision model.** Requests of a client key with an `allowedProviders` list or
+  `tracePrivacy: "metadata-only"` are no longer sent to the shadow decision model; their
+  traces show the `jev-decision` observation as skipped (`key_restricted`). Other keys are
+  classified as before. Only installations with `HIVE_TYPESAFE_AI_KEY` or
+  `HIVE_ROUTER_OPENROUTER_KEY` set are affected.
+
 ### Security
 
+- With the shadow decision model on, the prompt of every text request was sent to the
+  decision service, also for a client key restricted to certain providers or set to keep
+  bodies out of traces. Such keys are now left out.
 - A request with a wrong client key that shares the first 8 characters of a stored key ran
   the slow scrypt check every time, so anyone who knew a key prefix could keep the gateway's
   thread pool busy. Failed checks are now limited per key prefix and client address.
