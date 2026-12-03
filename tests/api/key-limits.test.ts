@@ -66,9 +66,13 @@ beforeAll(async () => {
   await createKey('provider', { allowedProviders: ['secondary'] });
   await createKey('alias', { allowedModels: ['premium'] });
   await createKey('open', {});
+  for (const name of ['spend-a', 'spend-b', 'spend-c', 'spend-d', 'spend-e', 'spend-f']) await createKey(name, { quota: { dailyCostUsd: 1 } });
   // A routing trait: the alias `premium` sends the request to a model outside `synthetic-*`.
   await prisma.modelAlias.create({ data: { alias: 'premium', upstreamModel: 'other-model' } });
-  ollamaId = (await prisma.provider.create({ data: buildProviderCreateData({ slug: 'ollama', name: 'ollama', kind: ProviderKind.OLLAMA, baseUrl: 'https://ollama.example', maxRetries: 0, priority: 30 }) })).id;
+  ollamaId = (await prisma.provider.create({ data: {
+    ...buildProviderCreateData({ slug: 'ollama', name: 'ollama', kind: ProviderKind.OLLAMA, baseUrl: 'https://ollama.example', maxRetries: 0, priority: 30 }),
+    capabilityJson: JSON.stringify({ inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 1 }),
+  } })).id;
   const realFetch = globalThis.fetch;
   vi.stubGlobal('fetch', async (input: string | URL | Request, init: RequestInit = {}) => {
     const url = String(input instanceof Request ? input.url : input);
@@ -146,6 +150,87 @@ describe('per-key USD budget', () => {
     expect(stopped.headers.get('x-hive-quota-exceeded')).toBe('dailyCostUsd');
     const usage = await prisma.$queryRawUnsafe<Array<{ cost: number }>>('SELECT SUM(costUsd) AS cost FROM QuotaReservation WHERE clientApiKeyId=?', keyIds.budget);
     expect(usage[0]!.cost).toBeCloseTo(0.004);
+  });
+});
+
+describe('per-key USD budget on streams', () => {
+  const sse = (events: unknown[]) => new Response(events.map((event) => `data: ${typeof event === 'string' ? event : JSON.stringify(event)}\n\n`).join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  const delta = (content: string) => ({ id: 'chatcmpl-1', choices: [{ index: 0, delta: { content } }], usage: null });
+  const usageChunk = { id: 'chatcmpl-1', choices: [], usage: { prompt_tokens: 1000, completion_tokens: 1000, total_tokens: 2000 } };
+  /** The key's ledger rows once every request has been settled. */
+  const settled = async (name: string) => {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const rows = await prisma.$queryRawUnsafe<Array<{ costUsd: number | null; estimated: number | bigint; actualTokens: number | null }>>('SELECT costUsd,estimated,actualTokens FROM QuotaReservation WHERE clientApiKeyId=? ORDER BY createdAt', keyIds[name]);
+      if (rows.length > 0 && rows.every((row) => row.actualTokens !== null)) return rows.map((row) => ({ costUsd: row.costUsd, estimated: Number(row.estimated) }));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error('The request was never settled');
+  };
+
+  it('asks the provider for usage, charges it, and keeps the extra chunk from a client that did not ask', async () => {
+    upstreams.set(PRIMARY, () => sse([delta('Hello'), delta(' there'), usageChunk, '[DONE]']));
+    const response = await chat('spend-a', { stream: true });
+    const text = await response.text();
+    expect(sent[0]!.stream_options).toEqual({ include_usage: true });
+    expect(text).toBe(`data: ${JSON.stringify(delta('Hello'))}\n\ndata: ${JSON.stringify(delta(' there'))}\n\ndata: [DONE]\n\n`);
+    expect(await settled('spend-a')).toEqual([{ costUsd: 0.002, estimated: 0 }]);
+  });
+
+  it('relays the usage chunk to a client that asked for it', async () => {
+    upstreams.set(PRIMARY, () => sse([delta('Hello'), usageChunk, '[DONE]']));
+    const response = await chat('spend-b', { stream: true, stream_options: { include_usage: true } });
+    expect(await response.text()).toContain(JSON.stringify(usageChunk));
+    expect(await settled('spend-b')).toEqual([{ costUsd: 0.002, estimated: 0 }]);
+  });
+
+  it('charges an estimate when the provider reports no usage', async () => {
+    const answer = 'x'.repeat(4000);
+    upstreams.set(PRIMARY, () => sse([delta(answer), '[DONE]']));
+    const request = { model: 'synthetic-model', messages: [{ role: 'user', content: 'hello' }], stream: true };
+    await (await chat('spend-c', { stream: true })).text();
+    // About four characters per token: the request body, and the generated text without its event framing.
+    const expected = (Math.ceil(JSON.stringify(request).length / 4) + 1000) / 1_000_000;
+    const [row] = await settled('spend-c');
+    expect(row!.estimated).toBe(1);
+    expect(row!.costUsd).toBeCloseTo(expected, 9);
+  });
+
+  it('asks again without the option when a provider refuses it', async () => {
+    upstreams.set(PRIMARY, (init) => (String(init.body).includes('stream_options')
+      ? Response.json({ error: { message: 'Unknown field: stream_options' } }, { status: 400 })
+      : sse([delta('Hello'), '[DONE]'])));
+    const response = await chat('spend-d', { stream: true });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('Hello');
+    expect(sent.map((body) => 'stream_options' in body)).toEqual([true, false]);
+    const [row] = await settled('spend-d');
+    expect(row).toMatchObject({ estimated: 1 });
+    expect(row!.costUsd).toBeGreaterThan(0);
+  });
+
+  it('charges an estimate for an answer without usage that is not streamed', async () => {
+    upstreams.set(PRIMARY, () => Response.json({ id: 'chatcmpl-1', choices: [{ message: { role: 'assistant', content: 'ok' } }] }));
+    expect((await chat('spend-e')).status).toBe(200);
+    const [row] = await settled('spend-e');
+    expect(row).toMatchObject({ estimated: 1 });
+    expect(row!.costUsd).toBeGreaterThan(0);
+  });
+
+  it('charges the token counts a native Ollama generation reports', async () => {
+    upstreams.set('https://ollama.example/api/chat', () => new Response('{"message":{"content":"Hel"},"done":false}\n{"message":{"content":"lo"},"done":true,"prompt_eval_count":1200,"eval_count":800}\n', { status: 200, headers: { 'content-type': 'application/x-ndjson' } }));
+    const response = await app.request('/api/chat', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${keyFor('spend-f')}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'synthetic-small', messages: [{ role: 'user', content: 'hello' }] }),
+    });
+    expect(response.status).toBe(200);
+    expect(await settled('spend-f')).toEqual([{ costUsd: 0.002, estimated: 0 }]);
+  });
+
+  it('leaves the request of a key without a spend budget as it is', async () => {
+    upstreams.set(PRIMARY, () => sse([delta('Hello'), '[DONE]']));
+    await (await chat('open', { stream: true })).text();
+    expect('stream_options' in sent[0]!).toBe(false);
   });
 });
 

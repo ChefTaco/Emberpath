@@ -5,7 +5,7 @@ export interface LedgerLimits {
   dailyRequests?: number | undefined; monthlyRequests?: number | undefined; dailyTokens?: number | undefined; monthlyTokens?: number | undefined;
   /** Requests and tokens in the last 60 seconds. Tokens are the actual count once settled, the reservation until then. */
   requestsPerMinute?: number | undefined; tokensPerMinute?: number | undefined;
-  /** Spend (UTC day and month) from operator-declared provider prices; requests without a known cost add nothing. */
+  /** Spend (UTC day and month) from operator-declared provider prices; a request on a provider without declared prices adds nothing. */
   dailyCostUsd?: number | undefined; monthlyCostUsd?: number | undefined;
 }
 export interface MinuteUsage { requests: number; tokens: number }

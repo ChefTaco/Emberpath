@@ -11,8 +11,31 @@
   longer counts. Add the alias name to `allowedModels` for keys that are meant to use a
   trait. Keys without `allowedModels`, and requests without a trait, are unchanged.
 
+- **Spend budgets count answers without reported usage.** A key's `dailyCostUsd` and
+  `monthlyCostUsd` used to count a request as nothing whenever the provider reported no token
+  usage. Such a request is now charged an estimate (about four characters per token of the
+  request body and the generated text) at the provider's declared prices, and its ledger row
+  is marked estimated. Spend totals in key usage trends therefore include estimated requests
+  (`estimatedRequests` says how many). A provider without declared prices still counts as
+  nothing. Keys without a spend budget are not limited by this; their usage trends show the
+  estimated cost as well.
+- **Native Ollama generations use Ollama's own token counts.** `/api/chat` and
+  `/api/generate` answers that carry `prompt_eval_count` and `eval_count` are recorded with
+  those counts and no longer as estimates, so a key's token budget is settled at the reported
+  tokens (it kept the full reservation before) and its spend at the declared prices.
+- **Streams of keys with a spend budget.** For a key with `dailyCostUsd` or `monthlyCostUsd`,
+  Emberpath adds `stream_options.include_usage` to streamed `/v1/chat/completions` and
+  `/v1/completions` requests. A client that did not ask for usage does not see the extra
+  usage chunk. A provider that answers `400` or `422` to the option is asked again without
+  it (one more upstream request), and the answer is then charged by estimate.
+
 ### Security
 
+- A client key with a spend budget could stream without `stream_options.include_usage`, or
+  use a native Ollama route, and have the request count as nothing. Streams now ask the
+  provider for usage, native Ollama generations are charged the token counts Ollama reports
+  (`prompt_eval_count`, `eval_count`), and an answer without reported usage is charged an
+  estimate.
 - A client key with `allowedModels` could reach a model outside its list by naming an
   allowed model in the body and a routing trait that resolves elsewhere. The key's list is
   now checked against the name the request routes by. A key that lists an alias can now also

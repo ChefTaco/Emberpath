@@ -4,6 +4,7 @@ import { metadata } from '../release/runtime.js';
 import { packageRoot as releasePackageRoot } from '../config/paths.js';
 import { sqliteWrite } from '../storage/sqlite-write.js';
 import { observeStream } from "./observed-stream.js";
+import { needsStreamUsageRequest, ollamaNativeUsage, withoutUsageOnlyEvents, withStreamUsageRequest } from './stream-usage.js';
 import { TraceOutcome } from '../generated/prisma/client.js';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -272,21 +273,27 @@ async function buildRouteRequest(
   };
 }
 
-function estimateUsage(route: RouteRequest, responseBody?: string, reasoningBody?: string): UsageSnapshot {
+/**
+ * A rough usage estimate (about four characters per token) for an answer whose provider
+ * reported none. For a relayed event stream pass `generatedBytes`, the size of the generated
+ * text inside its events, so the event framing is not counted as output.
+ */
+function estimateUsage(route: RouteRequest, responseBody?: string, reasoningBody?: string, generatedBytes?: number): UsageSnapshot {
   const inputText = route.requestBodyText ?? '';
   const outputText = responseBody ?? '';
   const reasoningText = reasoningBody ?? '';
 
   const countWords = (value: string): number => value.trim() ? value.trim().split(/\s+/).length : 0;
   const roughTokens = (value: string): number => Math.ceil(value.length / 4);
+  const outputTokens = generatedBytes === undefined ? roughTokens(outputText) : Math.ceil(generatedBytes / 4);
 
   return {
     inputWords: countWords(inputText),
     outputWords: countWords(outputText),
     totalWords: countWords(inputText) + countWords(outputText),
     inputTokens: roughTokens(inputText),
-    outputTokens: roughTokens(outputText),
-    totalTokens: roughTokens(inputText) + roughTokens(outputText),
+    outputTokens,
+    totalTokens: roughTokens(inputText) + outputTokens,
     reasoningTokens: roughTokens(reasoningText),
   };
 }
@@ -328,11 +335,13 @@ async function runExecutionWithFailover(
   traceId: string,
   deadlineMs: number,
   logprobsRouting?: LogprobsRouting,
+  askStreamUsage = false,
 ): Promise<FailoverResult> {
   const candidateProviders = decision.candidateProviderIds
     .map((providerId) => providers.find((provider) => provider.id === providerId))
     .filter((provider): provider is ProviderRuntime => Boolean(provider));
   const upstreamRoute = withResolvedRouteModel(route, decision.targetModel);
+  const streamUsageRoute = askStreamUsage ? withStreamUsageRequest(upstreamRoute) : undefined;
 
   let lastFailureResponse: Response | undefined;
   let lastFailureError: string | undefined;
@@ -414,7 +423,7 @@ async function runExecutionWithFailover(
       };
       try {
         upstreamAttempts += 1;
-        const execution = await executeWithOptionalLogprobs(adapter, upstreamRoute, provider, traceId, logprobsRouting, () => { upstreamAttempts += 1; });
+        const execution = await executeWithOptionalStreamUsage(adapter, upstreamRoute, streamUsageRoute, provider, traceId, logprobsRouting, () => { upstreamAttempts += 1; });
         lastUpstreamExhausted = upstreamExhausted(execution.response.headers);
 
         if (shouldFailoverStatus(execution.response.status)) {
@@ -555,6 +564,35 @@ async function executeWithOptionalLogprobs(
   return adapter.execute(route, provider);
 }
 
+/**
+ * Run one provider attempt, asking for the stream's token usage when the caller's spend is
+ * budgeted (`withUsage` is the request with `stream_options.include_usage`). A provider that
+ * refuses the option (HTTP 400 or 422) is asked again without it; its usage is then estimated.
+ */
+async function executeWithOptionalStreamUsage(
+  adapter: ReturnType<typeof getProviderAdapter>,
+  route: RouteRequest,
+  withUsage: RouteRequest | undefined,
+  provider: ProviderRuntime,
+  traceId: string,
+  logprobsRouting: LogprobsRouting | undefined,
+  countRetry: () => void,
+): Promise<ProviderExecution> {
+  if (!withUsage) return executeWithOptionalLogprobs(adapter, route, provider, traceId, logprobsRouting, countRetry);
+  const execution = await executeWithOptionalLogprobs(adapter, withUsage, provider, traceId, logprobsRouting, countRetry);
+  if (execution.response.status !== 400 && execution.response.status !== 422) return execution;
+  const status = execution.response.status;
+  discardResponse(execution.response);
+  await addTraceEvent(traceId, {
+    type: 'usage.stream_usage_rejected',
+    phase: 'execution',
+    message: `Provider ${provider.slug} refused a request with stream usage reporting; repeating without it`,
+    data: { providerId: provider.id, status },
+  });
+  countRetry();
+  return executeWithOptionalLogprobs(adapter, route, provider, traceId, logprobsRouting, countRetry);
+}
+
 async function recordCognitiveSignals(traceId: string, envelope: CognitiveSignalsEnvelope): Promise<void> {
   const available = Object.values(envelope.signals).filter((signal) => signal?.status === 'available').length;
   await addTraceEvent(traceId, {
@@ -654,11 +692,17 @@ async function executeRoute(
   const clientKey = context.get('clientApiKey');
   let quotaWarnings: string[] = [];
   let quotaReservationId: string | undefined;
+  const allowance = outputAllowance(route);
+  // A route that generates: when its provider reports no usage, an estimate is priced instead.
+  const generates = allowance.kind !== 'none';
+  const limits = clientKey ? readClientKeyQuota(clientKey.metadataJson) : {};
+  const spendBudgeted = [limits.dailyCostUsd, limits.monthlyCostUsd].some((limit) => limit !== undefined && limit > 0);
+  // A streamed completion reports its usage only when asked, so a key with a spend budget
+  // always asks; the extra usage chunk is kept from a client that did not ask for it.
+  const askStreamUsage = spendBudgeted && needsStreamUsageRequest(route);
   if (clientKey) {
     const rawBody = route.requestBodyJson as Record<string, unknown> | undefined;
-    const limits = readClientKeyQuota(clientKey.metadataJson);
     const hardTokenLimit = Boolean(limits.dailyTokens || limits.monthlyTokens);
-    const allowance = outputAllowance(route);
     if (hardTokenLimit && allowance.kind !== 'none' && (allowance.kind !== 'explicit' || route.modalities.some((mode) => mode !== 'text'))) return context.json({ error: 'Token budgets require a bounded text request with an explicit maximum output token count; multimodal accounting is unavailable' }, 400);
     const maxOutput = allowance.kind === 'none' ? 0 : allowance.kind === 'explicit' ? allowance.tokens : 4096;
     const completions = Number(rawBody?.n ?? 1);
@@ -728,7 +772,7 @@ async function executeRoute(
 
   const deadlineMs = attemptDeadline(startedAt, loadEnv().EMBERPATH_REQUEST_DEADLINE_MS, attribution.execution);
   const logprobsRouting = telemetryPlan ? new LogprobsRouting(telemetryPlan) : undefined;
-  const executionResult = await runExecutionWithFailover(route, decision, providers, trace.traceId, deadlineMs, logprobsRouting);
+  const executionResult = await runExecutionWithFailover(route, decision, providers, trace.traceId, deadlineMs, logprobsRouting, askStreamUsage);
   const provider = executionResult.provider;
   const execution = executionResult.execution;
   const retrySignal = (status: number) => retrySignalFor({
@@ -778,7 +822,7 @@ async function executeRoute(
   const answeredModel = execution.providerModel ?? decision.targetModel ?? route.model;
   if (execution.tracePromise) {
     noteStreamedSignals(telemetryPlan, trace.traceId, route, provider, answeredModel, responseHeaders);
-    const response = new Response(execution.response.body, {
+    const response = new Response(askStreamUsage && execution.response.body ? withoutUsageOnlyEvents(execution.response.body) : execution.response.body, {
       status: execution.response.status,
       headers: responseHeaders,
     });
@@ -802,6 +846,8 @@ async function executeRoute(
         responseHeaders: traceResponseHeaders(execution.response.headers, responseHeaders),
         usage,
         estimatedUsage: execution.usage === undefined && tracePayload.usage === undefined,
+        // A stream that failed before its first byte generated nothing to charge.
+        chargeEstimatedUsage: generates && !(streamFailed && tracePayload.firstByteMs === undefined),
         responseBody: tracePayload.responseBody,
         reasoningBody: execution.reasoningText ?? tracePayload.reasoningText,
         responseMeta: { contentType },
@@ -830,7 +876,7 @@ async function executeRoute(
   if (execution.response.body && contentType.includes('text/event-stream')) {
     noteStreamedSignals(telemetryPlan, trace.traceId, route, provider, answeredModel, responseHeaders);
     const observed = observeStream(execution.response.body, loadEnv().MAX_TRACE_BODY_BYTES);
-    void observed.completed.then(async ({ text, firstByteMs, errored, bytesReceived, truncated, usage: streamUsage }) => {
+    void observed.completed.then(async ({ text, firstByteMs, errored, bytesReceived, truncated, usage: streamUsage, generatedBytes }) => {
       if (firstByteMs !== undefined) {
         streamFirstByteDuration.observe({ route: route.routeKey, provider: provider.slug }, firstByteMs);
       }
@@ -838,7 +884,7 @@ async function executeRoute(
       if (classification.failed) {
         streamFailureCounter.inc({ route: route.routeKey, provider: provider.slug, phase: classification.phase });
       }
-      const usage = execution.usage ?? streamUsage ?? estimateUsage(route, text, execution.reasoningText);
+      const usage = execution.usage ?? streamUsage ?? estimateUsage(route, text, execution.reasoningText, generatedBytes);
       await finalizeTrace({
         traceId: trace.traceId,
         statusCode: execution.response.status,
@@ -849,6 +895,7 @@ async function executeRoute(
         responseHeaders: traceResponseHeaders(execution.response.headers, responseHeaders),
         usage,
         estimatedUsage: execution.usage === undefined && streamUsage === undefined,
+        chargeEstimatedUsage: generates && !(classification.failed && classification.phase === 'pre-first-byte'),
         responseBody: text,
         reasoningBody: execution.reasoningText,
         responseMeta: classification.failed
@@ -878,14 +925,16 @@ async function executeRoute(
       log('error', 'Failed to capture SSE trace', { error: error instanceof Error ? error.message : String(error) });
     });
 
-    return new Response(observed.stream, {
+    return new Response(askStreamUsage ? withoutUsageOnlyEvents(observed.stream) : observed.stream, {
       status: execution.response.status,
       headers: responseHeaders,
     });
   }
 
   const upstreamText = await execution.response.text();
-  const usage = execution.usage ?? estimateUsage(route, upstreamText, execution.reasoningText);
+  // A native Ollama generation reports its token counts in its closing object.
+  const reportedUsage = execution.usage ?? (route.endpointKind === 'ollama.native' && generates && execution.response.ok ? ollamaNativeUsage(upstreamText) : undefined);
+  const usage = reportedUsage ?? estimateUsage(route, upstreamText, execution.reasoningText);
   let responseText = upstreamText;
   // An Ollama listing names every model on the backend: a key with a model list sees its own.
   if (keyAccess.allowedModels && route.endpointKind === 'ollama.native' && OLLAMA_LISTING_PATHS.has(route.path) && execution.response.ok) {
@@ -922,7 +971,7 @@ async function executeRoute(
       headers: [...responseHeaders.entries()].filter(([name]) => name !== 'x-hive-quota-warning' && name !== RETRY_HEADER),
       body: responseText,
       usage,
-      estimatedUsage: execution.usage === undefined,
+      estimatedUsage: reportedUsage === undefined,
       providerId: provider.id,
       providerKind: provider.kind,
       ...(providerModel ? { providerModel } : {}),
@@ -939,7 +988,8 @@ async function executeRoute(
     providerModel: execution.providerModel ?? decision.targetModel ?? route.model,
     responseHeaders: traceResponseHeaders(execution.response.headers, responseHeaders),
     usage,
-    estimatedUsage: execution.usage === undefined,
+    estimatedUsage: reportedUsage === undefined,
+    chargeEstimatedUsage: generates && execution.response.ok,
     responseBody: responseText,
     reasoningBody: execution.reasoningText,
     responseMeta: { contentType },
@@ -1178,6 +1228,7 @@ async function executeDecisions(context: Context<{ Variables: AppVariables }>): 
     responseHeaders: traceResponseHeaders(execution.response.headers, responseHeaders),
     usage: execution.usage ?? estimateUsage(route, responseText),
     estimatedUsage: execution.usage === undefined,
+    chargeEstimatedUsage: execution.response.ok,
     pricing: 'input-only',
     responseBody: responseText,
     responseMeta: { contentType, decisionsApi: { backend: entry.backend, answerTypes } },

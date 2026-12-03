@@ -616,8 +616,14 @@ behaves as before):
 - `dailyCostUsd` and `monthlyCostUsd` (UTC) stop the key once its spend reaches the budget.
   Spend comes from the operator-declared provider prices (`inputCostPerMillionTokens` and
   `outputCostPerMillionTokens`) and is known only after a request ends, so requests already
-  running can take the key a little past the budget, and requests without a known price
-  (no declared price, or estimated usage) count as nothing.
+  running can take the key a little past the budget. A request served by a provider with no
+  declared price counts as nothing. When a provider generates an answer but reports no token
+  usage, an estimate is charged instead (about four characters per token of the request body
+  and of the generated text) and the ledger row is marked estimated. For such a key Emberpath
+  adds `stream_options.include_usage` to streamed `/v1/chat/completions` and
+  `/v1/completions` requests so the provider reports the real usage, and removes the extra
+  usage chunk from the stream when the client did not ask for it. A provider that refuses
+  the option (`400` or `422`) is asked again without it.
 - `allowedModels` lists model or alias names, or prefixes ending in `*`. A request may use a
   model when the name it routes by, or the model that name resolves to, is listed; a request
   without a model is allowed only for reads. Other requests get `403`. With a routing trait

@@ -1,5 +1,33 @@
 import type { UsageSnapshot } from '../telemetry/tracing.js';
-export interface StreamCapture { text: string; firstByteMs?: number; errored: boolean; bytesReceived: number; truncated: boolean; usage?: UsageSnapshot }
+export interface StreamCapture {
+  text: string; firstByteMs?: number; errored: boolean; bytesReceived: number; truncated: boolean; usage?: UsageSnapshot;
+  /** UTF-8 bytes of generated text in the stream's JSON events, when it carried any: the basis for a usage estimate. */
+  generatedBytes?: number;
+}
+
+/** Generated text in one stream event: chat and completion deltas, tool call arguments, Responses API deltas. */
+function generatedBytesIn(packet: Record<string, unknown>): number {
+  let bytes = 0;
+  const add = (value: unknown): void => { if (typeof value === 'string') bytes += Buffer.byteLength(value); };
+  if (Array.isArray(packet.choices)) {
+    for (const choice of packet.choices as unknown[]) {
+      if (!choice || typeof choice !== 'object') continue;
+      const { delta, text } = choice as { delta?: unknown; text?: unknown };
+      add(text);
+      if (!delta || typeof delta !== 'object') continue;
+      const { content, reasoning_content: reasoningContent, reasoning, tool_calls: toolCalls } = delta as Record<string, unknown>;
+      add(content); add(reasoningContent); add(reasoning);
+      if (Array.isArray(toolCalls)) {
+        for (const call of toolCalls as unknown[]) {
+          const fn = call && typeof call === 'object' ? (call as { function?: unknown }).function : undefined;
+          if (fn && typeof fn === 'object') { add((fn as { name?: unknown }).name); add((fn as { arguments?: unknown }).arguments); }
+        }
+      }
+    }
+  }
+  if (typeof packet.type === 'string' && packet.type.endsWith('.delta')) add(packet.delta);
+  return bytes;
+}
 
 /** A single backpressured reader: trace capture cannot keep abandoned work alive. */
 export function observeStream(source: ReadableStream<Uint8Array>, maxBytes: number): { stream: ReadableStream<Uint8Array>; completed: Promise<StreamCapture> } {
@@ -11,6 +39,7 @@ export function observeStream(source: ReadableStream<Uint8Array>, maxBytes: numb
   let firstByteMs: number | undefined;
   let settled = false;
   let usage: UsageSnapshot | undefined;
+  let generatedBytes: number | undefined;
   let line = '';
   let discardLine = false;
   const decoder = new TextDecoder();
@@ -20,6 +49,7 @@ export function observeStream(source: ReadableStream<Uint8Array>, maxBytes: numb
       if (!discardLine && line.startsWith('data:')) {
         try {
           const packet = JSON.parse(line.slice(5)) as Record<string, unknown>;
+          if (packet && typeof packet === 'object') generatedBytes = (generatedBytes ?? 0) + generatedBytesIn(packet);
           const value = packet.usage ?? (packet.response as Record<string, unknown> | undefined)?.usage;
           if (value && typeof value === 'object') {
             const raw = value as Record<string, unknown>;
@@ -39,7 +69,7 @@ export function observeStream(source: ReadableStream<Uint8Array>, maxBytes: numb
   const settle = (errored: boolean) => {
     if (settled) return;
     settled = true;
-    finish({ text: Buffer.concat(chunks).toString('utf8'), errored, bytesReceived: received, truncated: received > captured, ...(usage ? { usage } : {}), ...(firstByteMs !== undefined ? { firstByteMs } : {}) });
+    finish({ text: Buffer.concat(chunks).toString('utf8'), errored, bytesReceived: received, truncated: received > captured, ...(usage ? { usage } : {}), ...(generatedBytes !== undefined ? { generatedBytes } : {}), ...(firstByteMs !== undefined ? { firstByteMs } : {}) });
   };
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
