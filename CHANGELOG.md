@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [2.14.0] - 2026-12-03
+
+- No database migration; a Hive suite upgrade does not need `--allow-migrations` for Emberpath. New settings and changed defaults are listed under Upgrade notes; each has a value that restores the earlier behaviour.
 
 ### Upgrade notes
 
