@@ -77,6 +77,8 @@ export type TraceEventInput =
   | { type: 'cache.hit'; phase: 'execution'; message: string; data: { sourceTraceId: string; providerId: string } }
   | { type: 'provider.ineligible'; phase: 'routing'; message: string; data: { provider: string; backend?: string | undefined } }
   | { type: 'telemetry.logprobs_rejected'; phase: 'execution'; message: string; data: { providerId: string; status: number } }
+  | { type: 'usage.stream_usage_rejected'; phase: 'execution'; message: string; data: { providerId: string; status: number } }
+  | { type: 'stream.cut'; phase: 'execution'; message: string; data: { reason: 'client_stalled' | 'stream_lifetime'; limitMs: number } }
   | { type: 'telemetry.cognitive_signals'; phase: 'execution'; message: string; data: CognitiveSignalsEnvelope };
 
 export interface FinalizeTraceInput {
@@ -97,6 +99,11 @@ export interface FinalizeTraceInput {
    * tokens), so only the provider's declared input price is required.
    */
   pricing?: 'input-and-output' | 'input-only' | undefined;
+  /**
+   * The provider generated an answer but reported no usage: price the estimate in `usage`, so
+   * the request still counts towards the key's spend. The ledger row stays marked estimated.
+   */
+  chargeEstimatedUsage?: boolean | undefined;
   /** No provider produced an answer (all failed, none available): settle the quota reservation at zero. */
   noProviderAnswer?: boolean | undefined;
   /**
@@ -197,15 +204,19 @@ export async function finalizeTrace(input: FinalizeTraceInput): Promise<void> {
   const captureBodies = safeJsonParse<{ captureBodies?: boolean }>(tracePolicy.requestMetaJson, {}).captureBodies !== false;
   const provider = input.providerId ? await prisma.provider.findUnique({ where: { id: input.providerId }, select: { capabilityJson: true } }) : null;
   const prices = safeJsonParse<{ inputCostPerMillionTokens?: number; outputCostPerMillionTokens?: number }>(provider?.capabilityJson, {});
-  const known = !input.estimatedUsage && [prices.inputCostPerMillionTokens, prices.outputCostPerMillionTokens, input.usage?.inputTokens, input.usage?.outputTokens].every((value) => typeof value === 'number' && Number.isFinite(value) && value >= 0) && typeof prices.inputCostPerMillionTokens === 'number' && typeof prices.outputCostPerMillionTokens === 'number' && typeof input.usage?.inputTokens === 'number' && typeof input.usage?.outputTokens === 'number';
-  const inputOnlyKnown = input.pricing === 'input-only' && !input.estimatedUsage && typeof prices.inputCostPerMillionTokens === 'number' && Number.isFinite(prices.inputCostPerMillionTokens) && prices.inputCostPerMillionTokens >= 0 && typeof input.usage?.inputTokens === 'number' && Number.isFinite(input.usage.inputTokens) && input.usage.inputTokens >= 0;
+  const amount = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+  // Provider-reported usage is always priced; an estimate only where the caller says the
+  // provider did generate (see `chargeEstimatedUsage`).
+  const priceable = !input.estimatedUsage || input.chargeEstimatedUsage === true;
+  const known = priceable && amount(prices.inputCostPerMillionTokens) && amount(prices.outputCostPerMillionTokens) && amount(input.usage?.inputTokens) && amount(input.usage?.outputTokens);
+  const inputOnlyKnown = input.pricing === 'input-only' && priceable && amount(prices.inputCostPerMillionTokens) && amount(input.usage?.inputTokens);
   const answerCostUsd = input.pricing === 'input-only'
     ? inputOnlyKnown ? (input.usage!.inputTokens! * prices.inputCostPerMillionTokens!) / 1_000_000 : undefined
     : known ? (input.usage!.inputTokens! * prices.inputCostPerMillionTokens! + input.usage!.outputTokens! * prices.outputCostPerMillionTokens!) / 1_000_000 : undefined;
   const supplemental = input.supplementalUsage;
-  // An estimated supplement leaves the cost unknown and keeps the reservation, like estimated answer usage.
+  // An estimated supplement keeps the token reservation, like estimated answer usage.
   const supplementalCostUsd = !supplemental ? 0
-    : !supplemental.estimated && typeof prices.inputCostPerMillionTokens === 'number' && typeof prices.outputCostPerMillionTokens === 'number'
+    : (!supplemental.estimated || input.chargeEstimatedUsage === true) && typeof prices.inputCostPerMillionTokens === 'number' && typeof prices.outputCostPerMillionTokens === 'number'
       ? (supplemental.inputTokens * prices.inputCostPerMillionTokens + supplemental.outputTokens * prices.outputCostPerMillionTokens) / 1_000_000
       : undefined;
   const costUsd = answerCostUsd !== undefined && supplementalCostUsd !== undefined ? answerCostUsd + supplementalCostUsd : undefined;

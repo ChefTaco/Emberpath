@@ -1814,6 +1814,8 @@ export function createAdminApp(dependencies: AdminAppDependencies = {}): Hono<{ 
     onError: (context) => context.json({ error: 'Request body too large' }, 413),
   }));
   app.use('/api/*', attachAdminSessionAndEnforcePermission);
+  // The older spelling of /api/docs: the same session and permission checks apply.
+  app.use('/api-docs/*', attachAdminSessionAndEnforcePermission);
 
   app.all('/v1/*', proxyHiveMemRequest);
   app.all('/dashboard', proxyHiveMemRequest);

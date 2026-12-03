@@ -4,14 +4,17 @@ import { metadata } from '../release/runtime.js';
 import { packageRoot as releasePackageRoot } from '../config/paths.js';
 import { sqliteWrite } from '../storage/sqlite-write.js';
 import { observeStream } from "./observed-stream.js";
+import { withClientStreamLimits, type StreamCutReason } from './client-stream-limits.js';
+import { needsStreamUsageRequest, ollamaNativeUsage, withoutUsageOnlyEvents, withStreamUsageRequest } from './stream-usage.js';
 import { TraceOutcome } from '../generated/prisma/client.js';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { HTTPException } from 'hono/http-exception';
+import { routePath } from 'hono/route';
 import { decodeInferenceBody } from './request-body.js';
 import { outputAllowance } from './output-allowance.js';
 import { CACHE_HEADER, lookupCachedResponse, planResponseCache, storeCachedResponse, type CachedResponse } from './response-cache.js';
-import { acquireKeySlot, applyClientKeyAccess, modelAllowed, readClientKeyAccess, type ClientKeyAccess } from '../security/key-access.js';
+import { acquireKeySlot, allowsShadowDecision, applyClientKeyAccess, filterOllamaListing, modelAllowed, readClientKeyAccess, type ClientKeyAccess } from '../security/key-access.js';
 import type { Context } from 'hono';
 import { ZodError } from 'zod';
 import type { AppVariables } from '../types/app.js';
@@ -199,6 +202,49 @@ function collectModalities(payload: unknown, contentType: string | undefined, pa
   return Array.from(modalities);
 }
 
+/** Routes whose body is a file upload (multipart form), not JSON. */
+const UPLOAD_ENDPOINT_KINDS = new Set<EndpointKind>(['v1.audio.transcriptions', 'v1.audio.translations']);
+
+/** Ollama routes that also take the model as `name`, the older spelling of `model`. */
+const OLLAMA_NAME_PATHS = new Set(['/api/show', '/api/pull']);
+
+/**
+ * How a JSON route's body is declared: `json`, `unlabelled` (no content type, or the one a
+ * bare `curl -d` or a simple browser request sends for the JSON it posts), or `other`.
+ */
+function declaredBodyKind(contentType: string | undefined): 'json' | 'unlabelled' | 'other' {
+  const mediaType = contentType?.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (mediaType === 'application/json' || mediaType.endsWith('+json')) return 'json';
+  if (mediaType === '' || mediaType === 'application/x-www-form-urlencoded' || mediaType === 'text/plain') return 'unlabelled';
+  return 'other';
+}
+
+/**
+ * Parse the body of a JSON route the way the gateway will forward it. Routing (rules, key
+ * allowlists, budgets) reads the model and options from this object, so a body the gateway
+ * cannot read as one JSON object is refused here instead of being passed to a provider that
+ * might read it differently.
+ */
+function parseJsonRouteBody(text: string, contentType: string | undefined): Record<string, unknown> {
+  if (declaredBodyKind(contentType) === 'other') {
+    throw new HTTPException(415, { message: 'This route takes a JSON body; send it with Content-Type: application/json' });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new HTTPException(400, { message: 'The request body is not valid JSON' });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new HTTPException(400, { message: 'The request body must be a JSON object' });
+  }
+  // Some providers match field names without regard to case, so `Model` beside (or instead
+  // of) `model` would name a model that routing never saw.
+  const misspelt = Object.keys(parsed).find((key) => key !== 'model' && key.toLowerCase() === 'model');
+  if (misspelt !== undefined) throw new HTTPException(400, { message: `Unknown field "${misspelt}"; the model is named in "model"` });
+  return parsed as Record<string, unknown>;
+}
+
 async function buildRouteRequest(
   context: Context<{ Variables: AppVariables }>,
   endpointKind: EndpointKind,
@@ -206,10 +252,13 @@ async function buildRouteRequest(
 ): Promise<RouteRequest> {
   const rawRequest = context.req.raw.clone();
   const method = context.req.method;
-  const requestPath = new URL(context.req.url).pathname;
-  const path = options.upstreamPath ?? requestPath;
+  // The path of the route that matched, not the request's spelling of it: an encoded
+  // character (`/api/tag%73`) reaches the same handler, and route rules, output limits and
+  // the upstream call must all see the same path.
+  const path = options.upstreamPath ?? routePath(context);
   const queryString = new URL(context.req.url).search;
-  const contentType = context.req.header('content-type') ?? undefined;
+  let contentType = context.req.header('content-type') ?? undefined;
+  const headers = Object.fromEntries(context.req.raw.headers.entries());
 
   let bodyBuffer: Uint8Array | undefined;
   let requestBodyText: string | undefined;
@@ -222,7 +271,17 @@ async function buildRouteRequest(
     }
   }
 
-  if (bodyBuffer && contentType && (
+  // The Decisions API validates its own body and answers in its own error format.
+  const jsonRoute = !UPLOAD_ENDPOINT_KINDS.has(endpointKind) && endpointKind !== 'v1.decisions';
+  if (bodyBuffer && jsonRoute) {
+    requestBodyText = new TextDecoder().decode(bodyBuffer);
+    requestBodyJson = parseJsonRouteBody(requestBodyText, contentType);
+    if (declaredBodyKind(contentType) !== 'json') {
+      // Forwarded as what it is, so the provider reads it as the gateway did.
+      contentType = 'application/json';
+      headers['content-type'] = contentType;
+    }
+  } else if (bodyBuffer && contentType && (
     contentType.includes('application/json')
       || contentType.startsWith('text/')
       || contentType.includes('application/x-www-form-urlencoded')
@@ -231,7 +290,7 @@ async function buildRouteRequest(
     requestBodyText = new TextDecoder().decode(bodyBuffer);
   }
 
-  if (requestBodyText && contentType?.includes('application/json')) {
+  if (!jsonRoute && requestBodyText && contentType?.includes('application/json')) {
     try {
       requestBodyJson = JSON.parse(requestBodyText) as unknown;
     } catch {
@@ -240,13 +299,14 @@ async function buildRouteRequest(
   }
 
   const body = (requestBodyJson ?? {}) as Record<string, unknown>;
-  const model = typeof body.model === 'string' ? body.model : undefined;
+  const model = typeof body.model === 'string'
+    ? body.model
+    : endpointKind === 'ollama.native' && OLLAMA_NAME_PATHS.has(path) && typeof body.name === 'string' ? body.name : undefined;
   const headerTrait = context.req.header('x-hive-routing-trait') ?? context.req.header('x-routing-trait');
   const routingTrait = (options.routingTrait ?? headerTrait)?.trim() || undefined;
   const stream = body.stream === true;
   const toolsRequested = Array.isArray(body.tools) && body.tools.length > 0;
   const jsonSchemaRequested = Boolean(body.response_format || body.format || (body.text && typeof body.text === 'object' && 'format' in body.text));
-  const headers = Object.fromEntries(context.req.raw.headers.entries());
 
   return {
     requestId: context.get('requestId'),
@@ -272,24 +332,33 @@ async function buildRouteRequest(
   };
 }
 
-function estimateUsage(route: RouteRequest, responseBody?: string, reasoningBody?: string): UsageSnapshot {
+/**
+ * A rough usage estimate (about four characters per token) for an answer whose provider
+ * reported none. For a relayed event stream pass `generatedBytes`, the size of the generated
+ * text inside its events, so the event framing is not counted as output.
+ */
+function estimateUsage(route: RouteRequest, responseBody?: string, reasoningBody?: string, generatedBytes?: number): UsageSnapshot {
   const inputText = route.requestBodyText ?? '';
   const outputText = responseBody ?? '';
   const reasoningText = reasoningBody ?? '';
 
   const countWords = (value: string): number => value.trim() ? value.trim().split(/\s+/).length : 0;
   const roughTokens = (value: string): number => Math.ceil(value.length / 4);
+  const outputTokens = generatedBytes === undefined ? roughTokens(outputText) : Math.ceil(generatedBytes / 4);
 
   return {
     inputWords: countWords(inputText),
     outputWords: countWords(outputText),
     totalWords: countWords(inputText) + countWords(outputText),
     inputTokens: roughTokens(inputText),
-    outputTokens: roughTokens(outputText),
-    totalTokens: roughTokens(inputText) + roughTokens(outputText),
+    outputTokens,
+    totalTokens: roughTokens(inputText) + outputTokens,
     reasoningTokens: roughTokens(reasoningText),
   };
 }
+
+/** Native Ollama routes that list the backend's models. */
+const OLLAMA_LISTING_PATHS = new Set(['/api/tags', '/api/ps']);
 
 const CLIENT_DISCONNECTED = 'Client disconnected before a provider responded';
 
@@ -325,11 +394,13 @@ async function runExecutionWithFailover(
   traceId: string,
   deadlineMs: number,
   logprobsRouting?: LogprobsRouting,
+  askStreamUsage = false,
 ): Promise<FailoverResult> {
   const candidateProviders = decision.candidateProviderIds
     .map((providerId) => providers.find((provider) => provider.id === providerId))
     .filter((provider): provider is ProviderRuntime => Boolean(provider));
   const upstreamRoute = withResolvedRouteModel(route, decision.targetModel);
+  const streamUsageRoute = askStreamUsage ? withStreamUsageRequest(upstreamRoute) : undefined;
 
   let lastFailureResponse: Response | undefined;
   let lastFailureError: string | undefined;
@@ -411,7 +482,7 @@ async function runExecutionWithFailover(
       };
       try {
         upstreamAttempts += 1;
-        const execution = await executeWithOptionalLogprobs(adapter, upstreamRoute, provider, traceId, logprobsRouting, () => { upstreamAttempts += 1; });
+        const execution = await executeWithOptionalStreamUsage(adapter, upstreamRoute, streamUsageRoute, provider, traceId, logprobsRouting, () => { upstreamAttempts += 1; });
         lastUpstreamExhausted = upstreamExhausted(execution.response.headers);
 
         if (shouldFailoverStatus(execution.response.status)) {
@@ -552,6 +623,35 @@ async function executeWithOptionalLogprobs(
   return adapter.execute(route, provider);
 }
 
+/**
+ * Run one provider attempt, asking for the stream's token usage when the caller's spend is
+ * budgeted (`withUsage` is the request with `stream_options.include_usage`). A provider that
+ * refuses the option (HTTP 400 or 422) is asked again without it; its usage is then estimated.
+ */
+async function executeWithOptionalStreamUsage(
+  adapter: ReturnType<typeof getProviderAdapter>,
+  route: RouteRequest,
+  withUsage: RouteRequest | undefined,
+  provider: ProviderRuntime,
+  traceId: string,
+  logprobsRouting: LogprobsRouting | undefined,
+  countRetry: () => void,
+): Promise<ProviderExecution> {
+  if (!withUsage) return executeWithOptionalLogprobs(adapter, route, provider, traceId, logprobsRouting, countRetry);
+  const execution = await executeWithOptionalLogprobs(adapter, withUsage, provider, traceId, logprobsRouting, countRetry);
+  if (execution.response.status !== 400 && execution.response.status !== 422) return execution;
+  const status = execution.response.status;
+  discardResponse(execution.response);
+  await addTraceEvent(traceId, {
+    type: 'usage.stream_usage_rejected',
+    phase: 'execution',
+    message: `Provider ${provider.slug} refused a request with stream usage reporting; repeating without it`,
+    data: { providerId: provider.id, status },
+  });
+  countRetry();
+  return executeWithOptionalLogprobs(adapter, route, provider, traceId, logprobsRouting, countRetry);
+}
+
 async function recordCognitiveSignals(traceId: string, envelope: CognitiveSignalsEnvelope): Promise<void> {
   const available = Object.values(envelope.signals).filter((signal) => signal?.status === 'available').length;
   await addTraceEvent(traceId, {
@@ -569,6 +669,32 @@ function noteStreamedSignals(plan: TelemetryPlan | undefined, traceId: string, r
   const why = requestUnsupported(route) ?? { reason: 'provider_unsupported' as const, detail: `The ${provider.kind} adapter relays its answer as a stream` };
   void recordCognitiveSignals(traceId, unavailableEnvelope(plan, traceId, signalSource(provider, model), why)).catch((error) => {
     log('error', 'Failed to record cognitive signals', { error: error instanceof Error ? error.message : String(error) });
+  });
+}
+
+/**
+ * Relay a provider stream to the client under the client stall timeout and the stream
+ * lifetime limit, so a client that stops reading cannot keep a provider slot. A cut is
+ * recorded on the trace; the trace itself ends as a failed stream.
+ */
+function relayToClient(context: Context<{ Variables: AppVariables }>, stream: ReadableStream<Uint8Array>, traceId: string): ReadableStream<Uint8Array> {
+  const env = loadEnv();
+  const limits = { stallTimeoutMs: env.EMBERPATH_CLIENT_STALL_TIMEOUT_MS, maxLifetimeMs: env.EMBERPATH_STREAM_MAX_LIFETIME_MS };
+  return withClientStreamLimits(stream, limits, (reason: StreamCutReason) => {
+    const limitMs = reason === 'client_stalled' ? limits.stallTimeoutMs : limits.maxLifetimeMs;
+    const message = reason === 'client_stalled'
+      ? `Stream cut: the client took no data for ${limitMs} ms`
+      : `Stream cut: it ran longer than ${limitMs} ms`;
+    void addTraceEvent(traceId, { type: 'stream.cut', phase: 'execution', message, data: { reason, limitMs } }).catch((error) => {
+      log('error', 'Failed to record a cut stream', { error: error instanceof Error ? error.message : String(error) });
+    });
+    // A stalled client is not reading, so it would not see the failed stream: close its
+    // connection (the Node server passes the response as `outgoing`), which also frees the
+    // key's in-flight slot.
+    const outgoing = (context.env as { outgoing?: { destroy?: () => void } } | undefined)?.outgoing;
+    try {
+      outgoing?.destroy?.();
+    } catch { /* already closed */ }
   });
 }
 
@@ -651,11 +777,17 @@ async function executeRoute(
   const clientKey = context.get('clientApiKey');
   let quotaWarnings: string[] = [];
   let quotaReservationId: string | undefined;
+  const allowance = outputAllowance(route);
+  // A route that generates: when its provider reports no usage, an estimate is priced instead.
+  const generates = allowance.kind !== 'none';
+  const limits = clientKey ? readClientKeyQuota(clientKey.metadataJson) : {};
+  const spendBudgeted = [limits.dailyCostUsd, limits.monthlyCostUsd].some((limit) => limit !== undefined && limit > 0);
+  // A streamed completion reports its usage only when asked, so a key with a spend budget
+  // always asks; the extra usage chunk is kept from a client that did not ask for it.
+  const askStreamUsage = spendBudgeted && needsStreamUsageRequest(route);
   if (clientKey) {
     const rawBody = route.requestBodyJson as Record<string, unknown> | undefined;
-    const limits = readClientKeyQuota(clientKey.metadataJson);
     const hardTokenLimit = Boolean(limits.dailyTokens || limits.monthlyTokens);
-    const allowance = outputAllowance(route);
     if (hardTokenLimit && allowance.kind !== 'none' && (allowance.kind !== 'explicit' || route.modalities.some((mode) => mode !== 'text'))) return context.json({ error: 'Token budgets require a bounded text request with an explicit maximum output token count; multimodal accounting is unavailable' }, 400);
     const maxOutput = allowance.kind === 'none' ? 0 : allowance.kind === 'explicit' ? allowance.tokens : 4096;
     const completions = Number(rawBody?.n ?? 1);
@@ -668,7 +800,8 @@ async function executeRoute(
   }
 
   const providers = await listProviderRuntimes();
-  const decision = applyClientKeyAccess(await resolveRoute(route, providers), route, readClientKeyAccess(clientKey?.metadataJson), providers);
+  const keyAccess = readClientKeyAccess(clientKey?.metadataJson);
+  const decision = applyClientKeyAccess(await resolveRoute(route, providers, undefined, { shadowDecision: allowsShadowDecision(clientKey?.metadataJson) }), route, keyAccess, providers);
   const attribution = inboundAttribution(route);
 
   const trace = await startTrace({
@@ -724,7 +857,7 @@ async function executeRoute(
 
   const deadlineMs = attemptDeadline(startedAt, loadEnv().EMBERPATH_REQUEST_DEADLINE_MS, attribution.execution);
   const logprobsRouting = telemetryPlan ? new LogprobsRouting(telemetryPlan) : undefined;
-  const executionResult = await runExecutionWithFailover(route, decision, providers, trace.traceId, deadlineMs, logprobsRouting);
+  const executionResult = await runExecutionWithFailover(route, decision, providers, trace.traceId, deadlineMs, logprobsRouting, askStreamUsage);
   const provider = executionResult.provider;
   const execution = executionResult.execution;
   const retrySignal = (status: number) => retrySignalFor({
@@ -774,7 +907,10 @@ async function executeRoute(
   const answeredModel = execution.providerModel ?? decision.targetModel ?? route.model;
   if (execution.tracePromise) {
     noteStreamedSignals(telemetryPlan, trace.traceId, route, provider, answeredModel, responseHeaders);
-    const response = new Response(execution.response.body, {
+    const relayed = execution.response.body
+      ? relayToClient(context, askStreamUsage ? withoutUsageOnlyEvents(execution.response.body) : execution.response.body, trace.traceId)
+      : null;
+    const response = new Response(relayed, {
       status: execution.response.status,
       headers: responseHeaders,
     });
@@ -798,6 +934,8 @@ async function executeRoute(
         responseHeaders: traceResponseHeaders(execution.response.headers, responseHeaders),
         usage,
         estimatedUsage: execution.usage === undefined && tracePayload.usage === undefined,
+        // A stream that failed before its first byte generated nothing to charge.
+        chargeEstimatedUsage: generates && !(streamFailed && tracePayload.firstByteMs === undefined),
         responseBody: tracePayload.responseBody,
         reasoningBody: execution.reasoningText ?? tracePayload.reasoningText,
         responseMeta: { contentType },
@@ -826,7 +964,7 @@ async function executeRoute(
   if (execution.response.body && contentType.includes('text/event-stream')) {
     noteStreamedSignals(telemetryPlan, trace.traceId, route, provider, answeredModel, responseHeaders);
     const observed = observeStream(execution.response.body, loadEnv().MAX_TRACE_BODY_BYTES);
-    void observed.completed.then(async ({ text, firstByteMs, errored, bytesReceived, truncated, usage: streamUsage }) => {
+    void observed.completed.then(async ({ text, firstByteMs, errored, bytesReceived, truncated, usage: streamUsage, generatedBytes }) => {
       if (firstByteMs !== undefined) {
         streamFirstByteDuration.observe({ route: route.routeKey, provider: provider.slug }, firstByteMs);
       }
@@ -834,7 +972,7 @@ async function executeRoute(
       if (classification.failed) {
         streamFailureCounter.inc({ route: route.routeKey, provider: provider.slug, phase: classification.phase });
       }
-      const usage = execution.usage ?? streamUsage ?? estimateUsage(route, text, execution.reasoningText);
+      const usage = execution.usage ?? streamUsage ?? estimateUsage(route, text, execution.reasoningText, generatedBytes);
       await finalizeTrace({
         traceId: trace.traceId,
         statusCode: execution.response.status,
@@ -845,6 +983,7 @@ async function executeRoute(
         responseHeaders: traceResponseHeaders(execution.response.headers, responseHeaders),
         usage,
         estimatedUsage: execution.usage === undefined && streamUsage === undefined,
+        chargeEstimatedUsage: generates && !(classification.failed && classification.phase === 'pre-first-byte'),
         responseBody: text,
         reasoningBody: execution.reasoningText,
         responseMeta: classification.failed
@@ -874,15 +1013,22 @@ async function executeRoute(
       log('error', 'Failed to capture SSE trace', { error: error instanceof Error ? error.message : String(error) });
     });
 
-    return new Response(observed.stream, {
+    return new Response(relayToClient(context, askStreamUsage ? withoutUsageOnlyEvents(observed.stream) : observed.stream, trace.traceId), {
       status: execution.response.status,
       headers: responseHeaders,
     });
   }
 
   const upstreamText = await execution.response.text();
-  const usage = execution.usage ?? estimateUsage(route, upstreamText, execution.reasoningText);
+  // A native Ollama generation reports its token counts in its closing object.
+  const reportedUsage = execution.usage ?? (route.endpointKind === 'ollama.native' && generates && execution.response.ok ? ollamaNativeUsage(upstreamText) : undefined);
+  const usage = reportedUsage ?? estimateUsage(route, upstreamText, execution.reasoningText);
   let responseText = upstreamText;
+  // An Ollama listing names every model on the backend: a key with a model list sees its own.
+  if (keyAccess.allowedModels && route.endpointKind === 'ollama.native' && OLLAMA_LISTING_PATHS.has(route.path) && execution.response.ok) {
+    responseText = filterOllamaListing(upstreamText, keyAccess.allowedModels);
+    if (responseText !== upstreamText) responseHeaders.delete('content-length');
+  }
   let supplementalUsage: Parameters<typeof finalizeTrace>[0]['supplementalUsage'];
   if (telemetryPlan) {
     const measured = await measureCognitiveSignals({
@@ -913,7 +1059,7 @@ async function executeRoute(
       headers: [...responseHeaders.entries()].filter(([name]) => name !== 'x-hive-quota-warning' && name !== RETRY_HEADER),
       body: responseText,
       usage,
-      estimatedUsage: execution.usage === undefined,
+      estimatedUsage: reportedUsage === undefined,
       providerId: provider.id,
       providerKind: provider.kind,
       ...(providerModel ? { providerModel } : {}),
@@ -930,7 +1076,8 @@ async function executeRoute(
     providerModel: execution.providerModel ?? decision.targetModel ?? route.model,
     responseHeaders: traceResponseHeaders(execution.response.headers, responseHeaders),
     usage,
-    estimatedUsage: execution.usage === undefined,
+    estimatedUsage: reportedUsage === undefined,
+    chargeEstimatedUsage: generates && execution.response.ok,
     responseBody: responseText,
     reasoningBody: execution.reasoningText,
     responseMeta: { contentType },
@@ -959,13 +1106,14 @@ async function executeRoute(
 }
 
 /**
- * Run a request inside the calling key's in-flight limit (`quota.maxInFlight`): the slot is
+ * Run a request inside the calling key's in-flight limit: the key's own `quota.maxInFlight`
+ * when it sets one (0 lifts the limit), otherwise `EMBERPATH_KEY_MAX_IN_FLIGHT`. The slot is
  * held until the response body, stream included, has ended.
  */
 async function withKeyInFlightLimit(context: Context<{ Variables: AppVariables }>, run: () => Promise<Response>): Promise<Response> {
   const clientKey = context.get('clientApiKey');
-  const max = clientKey ? readClientKeyQuota(clientKey.metadataJson).maxInFlight : undefined;
-  if (!clientKey || max === undefined) return run();
+  const max = clientKey ? readClientKeyQuota(clientKey.metadataJson).maxInFlight ?? loadEnv().EMBERPATH_KEY_MAX_IN_FLIGHT : undefined;
+  if (!clientKey || max === undefined || max <= 0) return run();
   const release = acquireKeySlot(clientKey.id, max);
   if (!release) {
     requestCounter.inc({ plane: 'api', route: `${context.req.method} ${context.req.path}`, method: context.req.method, status: '429', provider: 'quota', outcome: 'quota_exceeded' });
@@ -1082,7 +1230,7 @@ async function executeDecisions(context: Context<{ Variables: AppVariables }>): 
   // Images are judged per backend by the planner, which names the feature when
   // a backend cannot take them, so they do not filter candidates here.
   const clientKey = context.get('clientApiKey');
-  const decision = applyClientKeyAccess(await resolveRoute({ ...route, modalities: [] }, providers), route, readClientKeyAccess(clientKey?.metadataJson), providers);
+  const decision = applyClientKeyAccess(await resolveRoute({ ...route, modalities: [] }, providers, undefined, { shadowDecision: allowsShadowDecision(clientKey?.metadataJson) }), route, readClientKeyAccess(clientKey?.metadataJson), providers);
   const attribution = inboundAttribution(route);
   const trace = await startTrace({
     requestId: route.requestId,
@@ -1169,6 +1317,7 @@ async function executeDecisions(context: Context<{ Variables: AppVariables }>): 
     responseHeaders: traceResponseHeaders(execution.response.headers, responseHeaders),
     usage: execution.usage ?? estimateUsage(route, responseText),
     estimatedUsage: execution.usage === undefined,
+    chargeEstimatedUsage: execution.response.ok,
     pricing: 'input-only',
     responseBody: responseText,
     responseMeta: { contentType, decisionsApi: { backend: entry.backend, answerTypes } },

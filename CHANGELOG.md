@@ -1,5 +1,148 @@
 # Changelog
 
+## [Unreleased]
+
+### Upgrade notes
+
+- **Keys with `allowedModels` that use routing traits.** A request with a routing trait
+  (`x-hive-routing-trait`, `x-routing-trait` or `/v1/traits/<trait>/...`) is now checked
+  against the trait: the trait's alias name, or the model it resolves to, must be on the
+  key's list. The `model` in the body, which routing ignores when a trait is given, no
+  longer counts. Add the alias name to `allowedModels` for keys that are meant to use a
+  trait. Keys without `allowedModels`, and requests without a trait, are unchanged.
+
+- **Spend budgets count answers without reported usage.** A key's `dailyCostUsd` and
+  `monthlyCostUsd` used to count a request as nothing whenever the provider reported no token
+  usage. Such a request is now charged an estimate (about four characters per token of the
+  request body and the generated text) at the provider's declared prices, and its ledger row
+  is marked estimated. Spend totals in key usage trends therefore include estimated requests
+  (`estimatedRequests` says how many). A provider without declared prices still counts as
+  nothing. Keys without a spend budget are not limited by this; their usage trends show the
+  estimated cost as well.
+- **Native Ollama generations use Ollama's own token counts.** `/api/chat` and
+  `/api/generate` answers that carry `prompt_eval_count` and `eval_count` are recorded with
+  those counts and no longer as estimates, so a key's token budget is settled at the reported
+  tokens (it kept the full reservation before) and its spend at the declared prices.
+- **Streams of keys with a spend budget.** For a key with `dailyCostUsd` or `monthlyCostUsd`,
+  Emberpath adds `stream_options.include_usage` to streamed `/v1/chat/completions` and
+  `/v1/completions` requests. A client that did not ask for usage does not see the extra
+  usage chunk. A provider that answers `400` or `422` to the option is asked again without
+  it (one more upstream request), and the answer is then charged by estimate.
+
+- **New limits on how much provider capacity one client can hold.** Four defaults change or
+  are new; each is a setting, and `0` restores the old unlimited behaviour:
+  - `EMBERPATH_KEY_MAX_IN_FLIGHT` (new, default `64`): a client key without its own
+    `quota.maxInFlight` may have 64 requests running at once (streams and requests waiting
+    for a provider included). One more answers `429` with `retry-after: 1` and
+    `x-hive-quota-exceeded: maxInFlight`. A client that sends more than 64 requests at once
+    with one key needs a higher value, or `quota.maxInFlight` on that key (`0` lifts the
+    limit for the key).
+  - `EMBERPATH_CLIENT_STALL_TIMEOUT_MS` (new, default `120000`): a relayed stream whose
+    client takes no data for two minutes is cut and its connection closed. The timer runs
+    only while data is waiting for the client, so a long generation whose client keeps
+    reading is never cut.
+  - `EMBERPATH_PROVIDER_QUEUE_MAX` now defaults to `512` (was `0`, no limit) and
+    `EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS` to `3600000`, one hour (was `0`, no limit). A
+    request turned away tries the next candidate provider or gets `503`, as before when the
+    settings were set by hand. An installation that sets either value keeps its value.
+  - `EMBERPATH_STREAM_MAX_LIFETIME_MS` (new, default `0`, off): an optional hard limit on how
+    long a relayed stream may run.
+
+- **Request bodies are read before routing.** On every route except the audio uploads and
+  `/v1/decisions` (which already did this), a body that is declared as something other than
+  JSON now gets `415`, and a body that is not one JSON object gets `400` from Emberpath
+  instead of being passed to the provider. A JSON body without a content type, or with
+  `text/plain` or `application/x-www-form-urlencoded` (what `curl -d` sends when no header is
+  given), is still served, and is forwarded as `application/json`. A top-level field that
+  spells `model` in another letter case (`Model`) gets `400`. Clients that send
+  `Content-Type: application/json`, as the OpenAI SDKs and Ollama clients do, are unaffected.
+- Native Ollama `/api/show` and `/api/pull` requests that name the model as `name` are now
+  routed by that model, so a key with `allowedModels` can use them (they were refused) and
+  model rules apply to them.
+- Traces and metrics record the path of the route that served a request (`/v1/completions`),
+  not a percent-encoded spelling of it.
+
+- **Repeated wrong client keys are throttled.** `EMBERPATH_KEY_CHECK_FAILURE_LIMIT` (new,
+  default `10`): after ten failed key checks in a minute for one key prefix from one client
+  address, further keys with that prefix from that address get `429` with `retry-after`
+  instead of `401` until the minute is over. Existing keys need no change, and a key that has
+  passed its check since Emberpath started is never held back. A client that retries a wrong
+  or revoked key in a loop now sees `429` after the tenth attempt. Behind a reverse proxy,
+  list the proxy in `EMBERPATH_TRUSTED_PROXIES` so clients are told apart; `0` turns the
+  limit off.
+
+- **Shadow decision model.** Requests of a client key with an `allowedProviders` list or
+  `tracePrivacy: "metadata-only"` are no longer sent to the shadow decision model; their
+  traces show the `jev-decision` observation as skipped (`key_restricted`). Other keys are
+  classified as before. Only installations with `HIVE_TYPESAFE_AI_KEY` or
+  `HIVE_ROUTER_OPENROUTER_KEY` set are affected.
+
+- `authSecretMasked` (and the Codex `accountIdMasked`) show less: at most a quarter of the
+  value, up to four characters at each end, nothing of a value shorter than 16 characters,
+  and always eight asterisks, whatever the length. A UI that shows the mask needs no change.
+
+- `GET /api-docs/index`, `/api-docs/openapi.json` and `/api-docs/providers/<id>` (the older
+  spelling of `/api/docs/...`) now need the `router:admin:read` permission, as `/api/docs`
+  does. OS-mode operators and full-access roles are unaffected; an Oathweave-relayed session
+  without that permission gets `403`.
+
+- **Client request headers sent to providers are an allowlist.** Emberpath used to forward
+  every request header except credentials, hop-by-hop and forwarding headers. It now
+  forwards only known ones (content negotiation, `user-agent`, idempotency keys, trace
+  context, `x-request-id`, the OpenAI, Anthropic and OpenRouter option headers, the Codex
+  session headers and the SDKs' `x-stainless-*` headers; the README lists them). A client that relies on another header
+  reaching its provider needs that name in `EMBERPATH_UPSTREAM_REQUEST_HEADER_ALLOW`, or
+  `EMBERPATH_UPSTREAM_REQUEST_HEADERS=passthrough` for the old behaviour.
+
+- **`HIVEMEM_INTERNAL_URL` with a HiveMem credential.** With `NODE_ENV=production` and
+  `HIVE_ROUTER_MEMORY_PROXY_TOKEN` or `EMBERPATH_HIVEMEM_CLIENT_ID` set, Emberpath no longer
+  starts when `HIVEMEM_INTERNAL_URL` is plain HTTP to an address that is not loopback: point
+  it at HiveMem's HTTPS endpoint and trust its certificate with `HIVEMEM_CA_CERT_PATH`. The
+  default (`http://127.0.0.1:18790`), any HTTPS address and the Hive suite's value are
+  unaffected. Outside production the same configuration starts and logs a warning.
+- **`SEED_CLIENT_API_KEY` shorter than 32 characters is no longer seeded** on a first start
+  (startup logs a warning instead). A key that an earlier version seeded keeps working.
+
+### Security
+
+- The HiveMem admin credential could be sent over plain HTTP to another host, and a short
+  `SEED_CLIENT_API_KEY` became a guessable client key. See the two upgrade notes above.
+- Headers that a proxy or identity layer in front of Emberpath adds to a request (a signed-in
+  user name, an internal tenant) were forwarded to the provider with everything else that was
+  not on a short list of refused names. Only known request headers are forwarded now.
+- The `/api-docs/*` paths answered any signed-in admin session, without the permission that
+  `/api/docs/*` asks for. Both now go through the same permission check.
+- The masked form of a stored provider secret showed its first and last four characters
+  whatever its length, which was most of a short secret, and its exact length. It now shows
+  at most a quarter of the secret and a fixed-width mask.
+- With the shadow decision model on, the prompt of every text request was sent to the
+  decision service, also for a client key restricted to certain providers or set to keep
+  bodies out of traces. Such keys are now left out.
+- A request with a wrong client key that shares the first 8 characters of a stored key ran
+  the slow scrypt check every time, so anyone who knew a key prefix could keep the gateway's
+  thread pool busy. Failed checks are now limited per key prefix and client address.
+- A route rule that matches on `models` did not apply to a request whose JSON body was sent
+  with a non-JSON content type, and a rule that matches on `paths` did not apply to a
+  percent-encoded spelling of the path (`/v1/completion%73`); both reached the provider.
+  Rules now see the parsed body and the routed path, and the routed path is the one sent
+  upstream.
+- One client key could hold every `concurrency` slot of a provider by opening streams and not
+  reading them, and requests waiting for a slot queued without limit. A stream whose client
+  stops reading is now cut after `EMBERPATH_CLIENT_STALL_TIMEOUT_MS` and its slot freed, a
+  key has a default in-flight limit, and the provider wait queue is bounded by default. A cut
+  is recorded on the trace as a `stream.cut` event.
+- A client key with a spend budget could stream without `stream_options.include_usage`, or
+  use a native Ollama route, and have the request count as nothing. Streams now ask the
+  provider for usage, native Ollama generations are charged the token counts Ollama reports
+  (`prompt_eval_count`, `eval_count`), and an answer without reported usage is charged an
+  estimate.
+- A client key with `allowedModels` could reach a model outside its list by naming an
+  allowed model in the body and a routing trait that resolves elsewhere. The key's list is
+  now checked against the name the request routes by. A key that lists an alias can now also
+  use it as a trait, which was refused before.
+- `GET /api/tags` and `GET /api/ps` list only the models a key with `allowedModels` may use.
+  They showed such a key every model on the Ollama backend.
+
 ## [2.13.2] - 2026-12-02
 
 - No database migration and no setting changes; a Hive suite upgrade does not need `--allow-migrations` for Emberpath. Behaves exactly as 2.13.1.

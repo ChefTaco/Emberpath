@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { serve, type ServerType } from '@hono/node-server';
-import { loadEnv } from './config/env.js';
+import { hiveMemInternalUrlProblem, loadEnv } from './config/env.js';
 import { prisma } from './storage/client.js';
 import { routerMigration } from './upgrade.js';
 import { bootstrapStorage } from './storage/bootstrap.js';
@@ -53,6 +53,11 @@ function listen(
 export async function startServer(): Promise<void> {
   const env = loadEnv();
   if (!env.HIVE_REHEARSAL) (await import('./release/runtime.js')).startUpdateChecks((await import('./config/paths.js')).packageInfo().version);
+
+  const hiveMemUrlProblem = hiveMemInternalUrlProblem(env);
+  if (hiveMemUrlProblem) {
+    log('warn', `HIVEMEM_INTERNAL_URL ${hiveMemUrlProblem}: the HiveMem admin credential is sent in clear text. This is refused when NODE_ENV=production.`);
+  }
 
   await routerMigration([], true);
   await prisma.$connect();

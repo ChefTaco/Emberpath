@@ -93,6 +93,25 @@ describe('admin read access control', () => {
     expect(encodedSeparator.status).toBe(400);
   });
 
+  it('asks the same permission for the /api-docs paths as for /api/docs', async () => {
+    mockSession();
+    vi.spyOn(prisma.provider, 'findMany').mockResolvedValue([{ id: 'p1', slug: 'local', name: 'Local', kind: 'OLLAMA', baseUrl: 'http://ollama.example:11434', enabled: true }] as never);
+    vi.spyOn(prisma.provider, 'findUnique').mockResolvedValue({ id: 'p1', slug: 'local', name: 'Local', kind: 'OLLAMA', baseUrl: 'http://ollama.example:11434', enabled: true } as never);
+    const app = createAdminApp();
+    // Signed in, but without any Router read permission.
+    const limited = await sessionCookie(['iam:users:read']);
+    for (const path of ['/api-docs/index', '/api-docs/openapi.json', '/api-docs/providers/p1', '/api-doc%73/index', '/api/docs/index']) {
+      const response = await app.request(path, { headers: { cookie: limited } });
+      expect(response.status, path).toBe(403);
+      await expect(response.json()).resolves.toMatchObject({ requiredPermission: 'router:admin:read' });
+    }
+    expect((await app.request('/api-docs/index')).status).toBe(401);
+    const reader = await sessionCookie(['router:admin:read']);
+    for (const path of ['/api-docs/index', '/api-docs/openapi.json', '/api-docs/providers/p1']) {
+      expect((await app.request(path, { headers: { cookie: reader } })).status, path).toBe(200);
+    }
+  });
+
   it('requires settings write access for configuration export', async () => {
     mockSession();
     const app = createAdminApp();

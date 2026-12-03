@@ -2,6 +2,7 @@ import { OATHWEAVE_JWKS_MAX_STALE_MS } from '@hivemagnus/hive-common/oathweave';
 import { config as loadDotEnv } from 'dotenv';
 import { DEFAULT_TRUSTED_PROXIES, isValidTrustedProxies, TRUSTED_PROXIES_ERROR } from '../security/client-address.js';
 import { oathweaveTokenUrl, oathweaveTokenUrlProblem } from '../security/oathweave-service-token.js';
+import { endpointProblem } from '@hivemagnus/hive-common/oathweave';
 import { join, resolve } from 'node:path';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { z } from 'zod';
@@ -191,9 +192,17 @@ export const envSchema = z.object({
   // the address forwarded to Oathweave and HiveMem): IPs, CIDRs, host names, loopback or none.
   EMBERPATH_TRUSTED_PROXIES: z.string().default(DEFAULT_TRUSTED_PROXIES).refine(isValidTrustedProxies, { error: TRUSTED_PROXIES_ERROR }),
   // Per-provider wait queue for a concurrency slot: at most this many waiting requests and this
-  // long a wait (0 = no limit, the default). A request turned away tries the next candidate.
-  EMBERPATH_PROVIDER_QUEUE_MAX: z.coerce.number().int().min(0).max(1_000_000).default(0),
-  EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS: z.coerce.number().int().min(0).max(3_600_000).default(0),
+  // long a wait (0 = no limit). A request turned away tries the next candidate.
+  EMBERPATH_PROVIDER_QUEUE_MAX: z.coerce.number().int().min(0).max(1_000_000).default(512),
+  EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS: z.coerce.number().int().min(0).max(3_600_000).default(3_600_000),
+  // Requests one client key may have running at once (waiting for a provider slot included)
+  // when its metadata sets no quota.maxInFlight; 0 = no limit.
+  EMBERPATH_KEY_MAX_IN_FLIGHT: z.coerce.number().int().min(0).max(1_000_000).default(64),
+  // A relayed stream is cut when its client takes no data for this long (0 = never). The
+  // timer runs only while data is waiting for the client, never while the provider generates.
+  EMBERPATH_CLIENT_STALL_TIMEOUT_MS: z.coerce.number().int().min(0).max(3_600_000).default(120_000),
+  // Longest a relayed stream may run at all (0 = no limit, the default).
+  EMBERPATH_STREAM_MAX_LIFETIME_MS: z.coerce.number().int().min(0).max(86_400_000).default(0),
   // Circuit breaker: this many failures within the window open a provider's circuit for the
   // open period; then one trial request decides whether it closes or opens again.
   EMBERPATH_CIRCUIT_FAILURE_THRESHOLD: z.coerce.number().int().min(1).max(1_000).default(3),
@@ -204,6 +213,12 @@ export const envSchema = z.object({
   // `passthrough` (every header except hop-by-hop ones and cookies, the 2.7.0 behaviour).
   EMBERPATH_UPSTREAM_RESPONSE_HEADERS: z.enum(['allowlist', 'passthrough']).default('allowlist'),
   EMBERPATH_UPSTREAM_RESPONSE_HEADER_ALLOW: z.string().default(''),
+  // Client request headers forwarded to providers: `allowlist` (content negotiation, user
+  // agent, idempotency, trace context and the provider APIs' own option headers) or
+  // `passthrough` (every header except credentials, hop-by-hop, proxy and suite-internal
+  // ones, the behaviour before this setting).
+  EMBERPATH_UPSTREAM_REQUEST_HEADERS: z.enum(['allowlist', 'passthrough']).default('allowlist'),
+  EMBERPATH_UPSTREAM_REQUEST_HEADER_ALLOW: z.string().default(''),
   OTEL_EXPORTER_OTLP_ENDPOINT: optionalUrlSchema,
   PROMETHEUS_PREFIX: z.string().default('hive_router_'),
   DEFAULT_TRACE_RETENTION_DAYS: z.coerce.number().int().min(1).default(7),
@@ -216,6 +231,9 @@ export const envSchema = z.object({
   // A client key that passed its (slow, scrypt) check is matched by digest for this long; the
   // key's row is still read on every request, so disabling or rotating it applies at once.
   EMBERPATH_API_KEY_CACHE_TTL_MS: z.coerce.number().int().min(0).max(3_600_000).default(60_000),
+  // Failed client key checks allowed per minute for one key prefix and client address before
+  // further unproven keys for that prefix are refused without the (slow) check; 0 = no limit.
+  EMBERPATH_KEY_CHECK_FAILURE_LIMIT: z.coerce.number().int().min(0).max(1_000_000).default(10),
   // A client key's lastUsedAt is written at most this often (0: on every request).
   EMBERPATH_KEY_LAST_USED_INTERVAL_MS: z.coerce.number().int().min(0).max(86_400_000).default(60_000),
   // GET /v1/models keeps a provider's live model list this long (0: ask on every call).
@@ -255,6 +273,21 @@ export const envSchema = z.object({
 });
 
 export type Env = z.infer<typeof envSchema>;
+
+/** A seeded client key shorter than this is not created: it would be a guessable API key. */
+export const MIN_SEED_CLIENT_API_KEY_LENGTH = 32;
+
+/**
+ * Why Emberpath should not send its HiveMem credential to HIVEMEM_INTERNAL_URL, or undefined
+ * when it may (or holds no such credential): the admin token for `/api/memory/*` must travel
+ * over HTTPS, or plain HTTP on a loopback address. The value is never echoed.
+ */
+export function hiveMemInternalUrlProblem(env: Pick<Env, 'HIVEMEM_INTERNAL_URL' | 'HIVE_ROUTER_MEMORY_PROXY_TOKEN' | 'EMBERPATH_HIVEMEM_CLIENT_ID'>): string | undefined {
+  if (!env.HIVE_ROUTER_MEMORY_PROXY_TOKEN && !env.EMBERPATH_HIVEMEM_CLIENT_ID) return undefined;
+  return endpointProblem(env.HIVEMEM_INTERNAL_URL, { allowInsecureLoopback: true }) === undefined
+    ? undefined
+    : 'must use HTTPS, or plain HTTP on a loopback address such as 127.0.0.1, while a HiveMem credential is configured';
+}
 
 export interface ConfigProblem {
   /** The environment variable to fix. */
@@ -379,6 +412,11 @@ export function inspectEnv(source: NodeJS.ProcessEnv = process.env): { env: Env 
   const iamTokenUrlProblem = env.HIVE_ROUTER_IAM_CLIENT_SECRET ? oathweaveTokenUrlProblem(oathweaveTokenUrl(env.HIVE_IAM_INTERNAL_URL)) : undefined;
   if (iamTokenUrlProblem) {
     add('HIVE_IAM_INTERNAL_URL', `HIVE_IAM_INTERNAL_URL ${iamTokenUrlProblem} while HIVE_ROUTER_IAM_CLIENT_SECRET is set, because Emberpath sends that client secret and sign-in passwords there. Point it at the Oathweave HTTPS endpoint (for example https://oathweave:4200) and trust its certificate with HIVE_ROUTER_IAM_CA_CERT_PATH or NODE_EXTRA_CA_CERTS.`);
+  }
+  // Refused in production; elsewhere startup logs a warning (see startServer).
+  const hiveMemUrlProblem = hiveMemInternalUrlProblem(env);
+  if (hiveMemUrlProblem && env.NODE_ENV === 'production') {
+    add('HIVEMEM_INTERNAL_URL', `HIVEMEM_INTERNAL_URL ${hiveMemUrlProblem}, because Emberpath sends its HiveMem admin credential there. Point it at the HiveMem HTTPS endpoint (for example https://hivemem:18790) and trust its certificate with HIVEMEM_CA_CERT_PATH.`);
   }
   if (env.HIVE_ROUTER_AUTH_MODE === 'iam-oidc' && !env.HIVE_ROUTER_IAM_CLIENT_SECRET) {
     add('HIVE_ROUTER_IAM_CLIENT_SECRET', 'HIVE_ROUTER_IAM_CLIENT_SECRET is required when HIVE_ROUTER_AUTH_MODE=iam-oidc. Set it to the hive-router client secret registered in Hive IAM (at least 24 characters), or use HIVE_ROUTER_AUTH_MODE=os.');

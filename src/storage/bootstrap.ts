@@ -1,7 +1,8 @@
 import { DECISIONS_API_ALIASES, DECISIONS_API_RULES, defaultHeuristicRules, defaultRouteRules, ROUTING_PROFILE_ALIASES, ROUTING_PROFILE_RULES } from '../routing/defaults.js';
 import { JEV_DECISIONS_TAG, OPENROUTER_JEV_MODEL, OPENROUTER_JEV_PROVIDER_SLUG, TYPESAFE_JEV_MODEL, TYPESAFE_JEV_PROVIDER_SLUG } from '../decisions-api/backends.js';
 import { AuthMode, ProviderKind } from '../generated/prisma/client.js';
-import { loadEnv } from '../config/env.js';
+import { loadEnv, MIN_SEED_CLIENT_API_KEY_LENGTH } from '../config/env.js';
+import { log } from '../telemetry/logger.js';
 import { encryptText, hashValue } from '../security/crypto.js';
 import { EXTERNALLY_MANAGED_PASSWORD_HASH, isAllowedAdminUser } from '../security/os-auth.js';
 import { prisma } from './client.js';
@@ -220,7 +221,14 @@ export async function bootstrapStorage(): Promise<void> {
       where: { keyPrefix: prefix },
     });
 
-    if (!existing) {
+    const tooShort = env.SEED_CLIENT_API_KEY.length < MIN_SEED_CLIENT_API_KEY_LENGTH;
+    if (tooShort) {
+      // An existing seeded key keeps working; a short one is never created.
+      log('warn', existing
+        ? `SEED_CLIENT_API_KEY is shorter than ${MIN_SEED_CLIENT_API_KEY_LENGTH} characters. The key it seeded earlier still works; replace it with a generated key (hive-router create-key) and remove the setting.`
+        : `SEED_CLIENT_API_KEY is shorter than ${MIN_SEED_CLIENT_API_KEY_LENGTH} characters and was not seeded. Use a random value of at least ${MIN_SEED_CLIENT_API_KEY_LENGTH} characters (for example: openssl rand -hex 32), or create a key with hive-router create-key.`);
+    }
+    if (!existing && !tooShort) {
       await prisma.clientApiKey.create({
         data: {
           name: 'Seeded API Key',

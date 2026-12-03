@@ -27,10 +27,24 @@ describe('security/crypto', () => {
     expect(decryptText(cipherText)).toBe('sk-test-secret');
   });
 
-  it('masks secrets without losing the edges', () => {
-    expect(maskSecret('abcdefgh12345678')).toBe('abcd********5678');
-    expect(maskSecret('short')).toBe('*****');
+  it('masks secrets, showing at most a quarter of a long one and nothing of a short one', () => {
+    // 32 characters or more: four at each end.
+    expect(maskSecret('abcdefghijklmnopqrstuvwxyz012345')).toBe('abcd********2345');
+    expect(maskSecret(`sk-${'x'.repeat(60)}-tail`)).toBe('sk-x********tail');
+    // 16 to 31 characters: a quarter, the end first.
+    expect(maskSecret('abcdefgh12345678')).toBe('********5678');
+    expect(maskSecret('abcdefghijkl123456789012')).toBe('ab********9012');
+    // Shorter secrets show nothing, and the mask does not give the length away.
+    expect(maskSecret('nine-char')).toBe('********');
+    expect(maskSecret('fifteen-chars-x')).toBe('********');
+    expect(maskSecret('short')).toBe('********');
+    expect(maskSecret('x')).toBe('********');
     expect(maskSecret(null)).toBeNull();
+    expect(maskSecret('')).toBeNull();
+    for (const length of [9, 12, 16, 20, 31, 32, 64, 200]) {
+      const masked = maskSecret('s'.repeat(length))!;
+      expect(masked.replaceAll('*', '').length, String(length)).toBeLessThanOrEqual(length / 4);
+    }
   });
 
   it('produces stable digests', () => {

@@ -319,6 +319,14 @@ Next steps:
      -d '{"messages":[{"role":"user","content":"Hello"}]}'
    ```
 
+Every route except the audio uploads takes one JSON object as its body. Emberpath reads it
+before routing, so route rules, key allowlists and budgets see the same model and options the
+provider will. A JSON body sent without a content type, or with the `text/plain` or
+`application/x-www-form-urlencoded` that a bare `curl -d` sends, is accepted and forwarded as
+`application/json`. Any other content type gets `415`; a body that is not one JSON object,
+or that spells the `model` field in another letter case, gets `400`. Route rules match the
+path of the route that served the request, whatever percent-encoding the client used.
+
 ## Configuration
 
 Configuration comes from environment variables. With `--env-file <path>` the
@@ -365,6 +373,7 @@ directory. Variables with no default are optional unless marked **required**.
 | Variable | Default | Description |
 |---|---|---|
 | `EMBERPATH_API_KEY_CACHE_TTL_MS` | `60000` | A client key that passed its scrypt check is matched by its SHA-256 digest for this long, so the slow check runs about once a minute per key instead of on every request. The key's row is still read on every request: disabling, deleting, expiring or rotating a key applies at once. `0` turns the cache off. |
+| `EMBERPATH_KEY_CHECK_FAILURE_LIMIT` | `10` | Failed client key checks allowed in a minute for one key prefix (the first 8 characters) and client address. Past it, further keys with that prefix from that client get `429` with `retry-after`, without the slow scrypt check, until the minute is over. A key that has already passed its check in this process is always checked, so the real key keeps working; a correct key used for the first time from a throttled address waits out the minute. The client address follows `EMBERPATH_TRUSTED_PROXIES`, and IPv6 clients are grouped by /64. `0` turns the limit off. |
 | `EMBERPATH_KEY_LAST_USED_INTERVAL_MS` | `60000` | A key's `lastUsedAt` is written at most this often (so it can be up to this much behind). `0` writes it on every request. |
 | `EMBERPATH_MODELS_CACHE_TTL_MS` | `5000` | `GET /v1/models` keeps the live model list of each provider without stored models this long, and concurrent calls share one upstream request. A provider whose settings change is asked again at once. `0` asks on every call. |
 
@@ -398,9 +407,9 @@ sent upstream; `no-store` keeps it out of the cache.
 | `EMBERPATH_RECENT_AUTH_SECONDS` | `900` | How long a sign-in or step-up counts as recent for credential and policy changes (60-43200). Reads never need one. |
 | `EMBERPATH_STEP_UP_AUDIENCES` | `hivexui-emberpath` | Comma-separated Oathweave client IDs whose ID tokens `POST /api/auth/step-up` accepts. |
 | `HIVE_ROUTER_OS_AUTH_COMMAND` | | Replaces `pamtester` with another command. Intended for tests and development. |
-| `EMBERPATH_TRUSTED_PROXIES` | `loopback` | Proxies in front of the admin listener whose `X-Forwarded-For` names the client: a comma- or space-separated list of IP addresses, CIDR ranges, host names (resolved through DNS, such as a Compose service), the presets `loopback`, `private` (RFC 1918 and IPv6 unique-local) and `linklocal`, and `none`. The header is read from the right only when the socket peer is listed, skipping further listed hops, so an address a caller wrote itself is never used. The result keys the sign-in throttle, is stored on the admin session and is the single `X-Forwarded-For` address sent to Oathweave and HiveMem. Behind Hive's ingress, list the ingress. |
+| `EMBERPATH_TRUSTED_PROXIES` | `loopback` | Proxies in front of Emberpath whose `X-Forwarded-For` names the client: a comma- or space-separated list of IP addresses, CIDR ranges, host names (resolved through DNS, such as a Compose service), the presets `loopback`, `private` (RFC 1918 and IPv6 unique-local) and `linklocal`, and `none`. The header is read from the right only when the socket peer is listed, skipping further listed hops, so an address a caller wrote itself is never used. The result keys the sign-in throttle and, on the API listener, the failed key check limit (`EMBERPATH_KEY_CHECK_FAILURE_LIMIT`), is stored on the admin session and is the single `X-Forwarded-For` address sent to Oathweave and HiveMem. Behind Hive's ingress, list the ingress. |
 | `HIVE_ROUTER_CLI_TOKEN` | | Shared token required by `hive-router create-key` when set. |
-| `SEED_CLIENT_API_KEY` | | Optional client key inserted on first start. |
+| `SEED_CLIENT_API_KEY` | | Optional client key inserted on first start. It must be at least 32 characters (for example `openssl rand -hex 32`); a shorter value is not seeded and startup logs a warning. A key seeded earlier keeps working. |
 
 ### Oathweave (IAM) integration (optional)
 
@@ -427,7 +436,7 @@ These settings keep their Hive IAM names. For HiveXUI single sign-on see
 
 | Variable | Default | Description |
 |---|---|---|
-| `HIVEMEM_INTERNAL_URL` | `http://127.0.0.1:18790` | HiveMem base URL for the `/api/memory/*`, `/v1/*` and `/dashboard` proxies. |
+| `HIVEMEM_INTERNAL_URL` | `http://127.0.0.1:18790` | HiveMem base URL for the `/api/memory/*`, `/v1/*` and `/dashboard` proxies. While a HiveMem credential is configured (`HIVE_ROUTER_MEMORY_PROXY_TOKEN` or the Oathweave client below) it must be HTTPS, or plain HTTP on a loopback address: with `NODE_ENV=production` anything else stops startup, and otherwise logs a warning. |
 | `HIVEMEM_PUBLIC_URL` | `PUBLIC_ADMIN_URL` | HiveMem URL shown to users and agents. |
 | `HIVEMEM_CA_CERT_PATH` | | Certificate trusted for HiveMem HTTPS. |
 | `EMBERPATH_HIVEMEM_CLIENT_ID` / `EMBERPATH_HIVEMEM_CLIENT_SECRET` | | Oathweave machine client for HiveMem. Emberpath fetches short-lived client credentials tokens (audience `hivemem`) and renews them in-process before they expire. Set both or neither. |
@@ -470,13 +479,18 @@ browser-issuer tokens. The suite controller sets these; see
 
 | Variable | Default | Description |
 |---|---|---|
-| `EMBERPATH_PROVIDER_QUEUE_MAX` | `0` | Most requests that may wait for one provider's `concurrency` slot; `0` means no limit. A request turned away tries the next candidate provider (or gets `503`) and does not count against the provider's circuit. |
-| `EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS` | `0` | Longest wait for a provider slot; `0` means no limit. A request whose client disconnects always leaves the queue. |
+| `EMBERPATH_PROVIDER_QUEUE_MAX` | `512` | Most requests that may wait for one provider's `concurrency` slot; `0` means no limit. A request turned away tries the next candidate provider (or gets `503`) and does not count against the provider's circuit. |
+| `EMBERPATH_PROVIDER_QUEUE_TIMEOUT_MS` | `3600000` | Longest wait for a provider slot (one hour by default); `0` means no limit. A request whose client disconnects always leaves the queue. |
+| `EMBERPATH_KEY_MAX_IN_FLIGHT` | `64` | Requests one client key may have running at once, streams and requests waiting for a provider slot included, in this Emberpath process; one more answers `429` with `x-hive-quota-exceeded: maxInFlight`. A key's own `quota.maxInFlight` replaces it (`0` there lifts the limit for that key). `0` means no default limit. To keep one key from holding every slot of a provider, set it (or the key's own limit) below that provider's `concurrency`. |
+| `EMBERPATH_CLIENT_STALL_TIMEOUT_MS` | `120000` | A relayed stream is cut, and its provider slot freed, when the client takes no data for this long. The timer runs only while data is waiting for the client, never while the provider is generating, so it does not limit how long a generation may take. `0` turns it off. |
+| `EMBERPATH_STREAM_MAX_LIFETIME_MS` | `0` | Longest a relayed stream may run at all; `0` (the default) means no limit. Set it only if no legitimate generation runs longer: it also stops a client that reads a stream very slowly on purpose. |
 | `EMBERPATH_CIRCUIT_FAILURE_THRESHOLD` | `3` | Failures within the window that open a provider's circuit. |
 | `EMBERPATH_CIRCUIT_WINDOW_MS` | `60000` | Rolling window in which failures count; older ones are forgotten. |
 | `EMBERPATH_CIRCUIT_OPEN_MS` | `30000` | How long an open circuit skips the provider. Then one trial request goes through: a success closes the circuit, a failure opens it again. |
 | `EMBERPATH_UPSTREAM_RESPONSE_HEADERS` | `allowlist` | `allowlist` relays `content-type`, `content-disposition`, `content-language`, `cache-control`, `retry-after` and `retry-after-ms`, and renames the upstream `x-request-id` and `x-ratelimit-*` headers to `x-emberpath-upstream-request-id` and `x-emberpath-upstream-ratelimit-*`. `passthrough` relays every upstream header except hop-by-hop headers and cookies (the behaviour before this setting). Traces keep every upstream header, redacted. |
 | `EMBERPATH_UPSTREAM_RESPONSE_HEADER_ALLOW` | | Comma-separated extra header names relayed as they are in `allowlist` mode. |
+| `EMBERPATH_UPSTREAM_REQUEST_HEADERS` | `allowlist` | Which of a client's request headers a provider is given. `allowlist` forwards `accept`, `accept-language`, `cache-control`, `content-type`, `user-agent`, `idempotency-key`, `x-idempotency-key`, `traceparent`, `tracestate`, `x-request-id`, `x-client-request-id`, the provider option headers `openai-beta`, `openai-organization`, `openai-project`, `anthropic-version`, `anthropic-beta`, `http-referer` and `x-title`, the Codex session headers `session_id`, `conversation_id` and `originator`, and the SDKs' `x-stainless-*` headers. `passthrough` forwards every header except the ones that are never forwarded (the behaviour before this setting). Never forwarded in either mode: credentials (`authorization`, `cookie`, `x-api-key` and names containing `secret`, `token`, `credential`, `password` or `api-key`), hop-by-hop headers, `host`, forwarding headers such as `x-forwarded-for`, `x-hive-execution`, `x-hive-retry` and the routing trait. Traces keep every request header, redacted. |
+| `EMBERPATH_UPSTREAM_REQUEST_HEADER_ALLOW` | | Comma-separated extra request header names forwarded in `allowlist` mode (never one of the headers that are never forwarded). |
 
 ## Admin access model
 
@@ -539,7 +553,9 @@ browser-issuer tokens. The suite controller sets these; see
 out keeps the stored secret.
 
 - **Reads hide credentials.** `GET /api/providers` returns `hasAuthSecret` and
-  a masked `authSecretMasked`, never the secret. Default headers are returned in
+  a masked `authSecretMasked`, never the secret. The mask shows at most a quarter
+  of the secret (up to four characters at each end) and nothing of a secret
+  shorter than 16 characters. Default headers are returned in
   clear only when they are known to be harmless (`anthropic-version`,
   `HTTP-Referer`, `X-Title`, `User-Agent` and similar). Every other value comes
   back as `[redacted]` and its name is listed in `redactedDefaultHeaders`. Send
@@ -612,18 +628,31 @@ behaves as before):
   seconds (tokens as reserved, then as the provider reported them). Exceeding them answers
   `429` with `retry-after: 60`.
 - `maxInFlight` caps the key's requests running at once, streams included, in this
-  Emberpath process; one more answers `429` with `x-hive-quota-exceeded: maxInFlight`.
+  Emberpath process; one more answers `429` with `x-hive-quota-exceeded: maxInFlight`. A key
+  without it gets `EMBERPATH_KEY_MAX_IN_FLIGHT` (64 by default); `0` lifts the limit for
+  the key.
 - `dailyCostUsd` and `monthlyCostUsd` (UTC) stop the key once its spend reaches the budget.
   Spend comes from the operator-declared provider prices (`inputCostPerMillionTokens` and
   `outputCostPerMillionTokens`) and is known only after a request ends, so requests already
-  running can take the key a little past the budget, and requests without a known price
-  (no declared price, or estimated usage) count as nothing.
+  running can take the key a little past the budget. A request served by a provider with no
+  declared price counts as nothing. When a provider generates an answer but reports no token
+  usage, an estimate is charged instead (about four characters per token of the request body
+  and of the generated text) and the ledger row is marked estimated. For such a key Emberpath
+  adds `stream_options.include_usage` to streamed `/v1/chat/completions` and
+  `/v1/completions` requests so the provider reports the real usage, and removes the extra
+  usage chunk from the stream when the client did not ask for it. A provider that refuses
+  the option (`400` or `422`) is asked again without it.
 - `allowedModels` lists model or alias names, or prefixes ending in `*`. A request may use a
-  model when the name it sends, or the model an alias resolves to, is listed; a request
-  without a model is allowed only for reads. Other requests get `403`.
+  model when the name it routes by, or the model that name resolves to, is listed; a request
+  without a model is allowed only for reads. Other requests get `403`. With a routing trait
+  (`x-hive-routing-trait` or `/v1/traits/<trait>/...`) the trait is the name the request
+  routes by and the `model` in the body counts for nothing, so list the trait's alias (or
+  the model it resolves to) for keys that use traits.
 - `allowedProviders` lists provider slugs or IDs; only those are candidates for the key's
   requests, and a request that only other providers could serve gets `403`.
-- `GET /v1/models` lists only the models and providers the key may use.
+- `GET /v1/models` lists only the models and providers the key may use, and the Ollama
+  listings `GET /api/tags` and `GET /api/ps` show a key with `allowedModels` only its models
+  (a name tagged `:latest` also matches an entry without the tag).
 
 ## Testing
 
@@ -966,7 +995,10 @@ observation: a profile (`standard`, `coding`, `hard`, `internet_data`,
 `dangerous`) plus injection and NSFW probabilities.
 
 Shadow mode never rewrites, reroutes or blocks requests. Multimodal requests
-and inputs larger than 24,000 bytes are skipped. Errors and timeouts are
+and inputs larger than 24,000 bytes are skipped. So are the requests of a client
+key that has an `allowedProviders` list or `tracePrivacy: "metadata-only"`: such
+a key's prompts go only to the providers it is allowed, and the trace records
+the observation as skipped with reason `key_restricted`. Errors and timeouts are
 recorded as unavailable, never as safe. Shadow calls add latency and provider
 cost, and that cost does not count toward client quotas.
 
