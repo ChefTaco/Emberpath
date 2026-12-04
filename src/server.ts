@@ -4,6 +4,7 @@ import { serve, type ServerType } from '@hono/node-server';
 import { hiveMemInternalUrlProblem, loadEnv } from './config/env.js';
 import { prisma } from './storage/client.js';
 import { routerMigration } from './upgrade.js';
+import { adaptiveTraceIndexSql } from './storage/schema.js';
 import { bootstrapStorage } from './storage/bootstrap.js';
 import { syncBuiltinApiDocs } from './storage/api-docs.js';
 import { createApiApp } from './api/app.js';
@@ -61,6 +62,7 @@ export async function startServer(): Promise<void> {
 
   await routerMigration([], true);
   await prisma.$connect();
+  await prisma.$executeRawUnsafe(adaptiveTraceIndexSql);
   await bootstrapStorage();
   await syncBuiltinApiDocs(env.PUBLIC_ADMIN_URL);
 

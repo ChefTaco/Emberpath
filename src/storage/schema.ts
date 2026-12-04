@@ -9,6 +9,9 @@ import { log } from '../telemetry/logger.js';
 
 export { resolveSqlitePath } from './sqlite-path.js';
 
+// This index is additive and carries no data needed by older Router versions.
+export const adaptiveTraceIndexSql = 'CREATE INDEX IF NOT EXISTS Trace_adaptive_samples ON Trace(providerId, startedAt, id)';
+
 /**
  * Apply additive `ALTER TABLE ... ADD COLUMN` migrations for any column defined
  * in prisma/schema.prisma that is missing from an existing table. `CREATE TABLE
@@ -70,6 +73,7 @@ export async function ensureSqliteSchema(): Promise<void> {
     for (const statement of indexStatements) {
       database.exec(statement);
     }
+    database.exec(adaptiveTraceIndexSql);
     new QuotaLedger(database).migrateRetainedHistory();
     if (applied.length > 0) {
       log('info', 'Applied additive SQLite column migrations', { columns: applied });

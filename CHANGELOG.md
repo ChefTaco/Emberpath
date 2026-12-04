@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Adaptive routing uses up to 5,000 eligible samples per provider. High-volume providers no longer crowd quieter ones out of the scoring window.
+
 ## [2.14.0] - 2026-12-03
 
 - No database migration; a Hive suite upgrade does not need `--allow-migrations` for Emberpath. New settings and changed defaults are listed under Upgrade notes; each has a value that restores the earlier behaviour.
