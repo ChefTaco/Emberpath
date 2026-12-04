@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [2.14.1] - 2026-12-04
+
 - Adaptive routing uses up to 5,000 eligible samples per provider. High-volume providers no longer crowd quieter ones out of the scoring window.
 
 ## [2.14.0] - 2026-12-03

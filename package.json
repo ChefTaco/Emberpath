@@ -1,6 +1,6 @@
 {
   "name": "@hivemagnus/emberpath",
-  "version": "2.14.0",
+  "version": "2.14.1",
   "description": "Emberpath: OpenAI-compatible model routing, providers, quotas and telemetry.",
   "keywords": [
     "hive",
@@ -85,7 +85,7 @@
     "check:doc-versions": "node scripts/check-doc-versions.mjs"
   },
   "dependencies": {
-    "@hivemagnus/hive-common": "^0.12.1",
+    "@hivemagnus/hive-common": "^0.12.2",
     "@hono/node-server": "^2.1.8",
     "@photostructure/sqlite": "3.3.1",
     "@prisma/client": "^7.8.0",
