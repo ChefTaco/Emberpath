@@ -168,21 +168,26 @@ export async function loadAdaptiveRoutingConfig(): Promise<AdaptiveRoutingConfig
   };
 }
 
-export async function loadProviderStats(windowMinutes: number): Promise<Map<string, ProviderStats>> {
+export async function loadProviderStats(windowMinutes: number, providerIds?: readonly string[]): Promise<Map<string, ProviderStats>> {
   const since = new Date(Date.now() - windowMinutes * 60_000);
-  const traces = await prisma.trace.findMany({
-    where: { startedAt: { gte: since }, providerId: { not: null } },
-    select: { providerId: true, outcome: true, durationMs: true, usageJson: true },
-    take: 5000,
-    orderBy: { startedAt: 'desc' },
-  });
-  const samples: ProviderTraceSample[] = traces.map((trace) => ({
-    providerId: trace.providerId,
-    outcome: trace.outcome,
-    durationMs: trace.durationMs,
-    totalTokens: parseTotalTokens(trace.usageJson),
-  }));
-  return computeProviderStats(samples);
+  const ids = providerIds ?? (await prisma.provider.findMany({ select: { id: true } })).map(provider => provider.id);
+  const stats = new Map<string, ProviderStats>();
+  for (const providerId of new Set(ids)) {
+    const traces = await prisma.trace.findMany({
+      where: { startedAt: { gte: since }, providerId, outcome: { not: 'DENIED' } },
+      select: { outcome: true, durationMs: true, usageJson: true },
+      take: 5000,
+      orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
+    });
+    const providerStats = computeProviderStats(traces.map((trace) => ({
+      providerId,
+      outcome: trace.outcome,
+      durationMs: trace.durationMs,
+      totalTokens: parseTotalTokens(trace.usageJson),
+    }))).get(providerId);
+    if (providerStats) stats.set(providerId, providerStats);
+  }
+  return stats;
 }
 
 export interface AdaptiveScoreResult {
@@ -195,13 +200,13 @@ export interface AdaptiveScoreResult {
  * Best-effort resolution of adaptive routing scores. Any telemetry failure
  * degrades gracefully to no adjustment so routing always proceeds.
  */
-export async function resolveAdaptiveScores(): Promise<AdaptiveScoreResult> {
+export async function resolveAdaptiveScores(providerIds?: readonly string[]): Promise<AdaptiveScoreResult> {
   try {
     const config = await loadAdaptiveRoutingConfig();
     if (!config.enabled) {
       return { config, scores: new Map(), stats: new Map() };
     }
-    const stats = await loadProviderStats(config.windowMinutes);
+    const stats = await loadProviderStats(config.windowMinutes, providerIds);
     return { config, scores: computeAdaptiveScores(stats, config), stats };
   } catch {
     return { config: DEFAULT_ADAPTIVE_CONFIG, scores: new Map(), stats: new Map() };

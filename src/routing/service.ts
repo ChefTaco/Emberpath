@@ -93,12 +93,12 @@ export async function resolveRoute(
   const alias = proposed && "alias" in proposed ? proposed.alias : routingModel
     ? await prisma.modelAlias.findUnique({ where: { alias: routingModel } })
     : null;
+  let candidateProviders = providers.filter((provider) => provider.provider.enabled);
   const [adaptive, objective] = await Promise.all([
-    resolveAdaptiveScores(),
+    resolveAdaptiveScores(candidateProviders.map(({ provider }) => provider.id)),
     proposed?.objective ? Promise.resolve(proposed.objective) : loadRoutingObjectiveConfig(),
   ]);
 
-  let candidateProviders = providers.filter((provider) => provider.provider.enabled);
   const triggeredRuleNames: string[] = [];
   let denialReason: string | undefined;
   let targetModel = route.model;

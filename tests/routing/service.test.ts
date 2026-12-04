@@ -303,10 +303,11 @@ describe('routing/service', () => {
       valueJson: JSON.stringify({ enabled: true, minSamples: 3, latencyTargetMs: 4000 }),
     });
     // fast-provider: fast + always succeeds; slow-provider: slow + frequently fails.
-    traceFindManyMock.mockResolvedValue([
+    const traces = [
       ...Array.from({ length: 5 }, () => ({ providerId: 'fast-provider', outcome: 'SUCCEEDED', durationMs: 200, usageJson: null })),
       ...Array.from({ length: 5 }, () => ({ providerId: 'slow-provider', outcome: 'FAILED', durationMs: 9000, usageJson: null })),
-    ]);
+    ];
+    traceFindManyMock.mockImplementation(async ({ where }) => traces.filter(trace => trace.providerId === where.providerId));
 
     const decision = await resolveRoute(
       buildRoute(),
